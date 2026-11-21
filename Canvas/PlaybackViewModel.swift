@@ -58,6 +58,7 @@ final class PlaybackViewModel: ObservableObject {
     @Published private(set) var overlayPlaceName: String?
     private var settings: CanvasSettings = .init()
     private var queue: [CanvasMediaItem] = []
+    private var futureQueue: [CanvasMediaItem] = []
     private var timerTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
     private var shuffleCycle = ShuffleCycle()
@@ -66,6 +67,10 @@ final class PlaybackViewModel: ObservableObject {
     private var replayingHistory = false
     private var previousIDs: [String] = []
     private var navigationHistory = PlaybackNavigationHistory()
+    private var availableItems: [String: CanvasMediaItem] = [:]
+    // A destination that has not published a frame is not replayable history.
+    // Opposite input cancels it back to the last committed route position.
+    private var pendingNavigationDirection: Int?
     private var configured = false
     private var currentMediaDuration: Double = 0
     private var playbackAllowed = true
@@ -178,8 +183,11 @@ final class PlaybackViewModel: ObservableObject {
         pendingFrameReload = false
         displayedFrame = nil
         queue = []
+        futureQueue = []
         queueCount = 0
         navigationHistory = PlaybackNavigationHistory()
+        availableItems = [:]
+        pendingNavigationDirection = nil
         mediaItems = nil
         libraryIsComplete = nil
         imageLoader = nil
@@ -242,7 +250,17 @@ final class PlaybackViewModel: ObservableObject {
             shuffleCycle = ShuffleCycle()
         }
 
+        let historicalTargetID = replayingHistory ? navigationHistory.current.map { $0.queue[$0.currentIndex].id } : nil
         let assets = mediaItems(settings)
+        availableItems = Dictionary(assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if rebuildQueue {
+            navigationHistory = PlaybackNavigationHistory()
+            pendingNavigationDirection = nil
+            replayingHistory = false
+        } else {
+            navigationHistory.retainAvailableItems(Set(availableItems.keys))
+            if let historicalTargetID, availableItems[historicalTargetID] == nil { replayingHistory = false }
+        }
         let queueCurrentAssetID = queue.indices.contains(currentIndex) ? queue[currentIndex].id : nil
         let displayedAssetID = displayedFrame?.asset.id
         let identityToPreserve = queueCurrentAssetID ?? displayedAssetID
@@ -288,7 +306,7 @@ final class PlaybackViewModel: ObservableObject {
         let completedFrameID = completedShuffle
             ? (shuffleCycle.lastGroupIDs.first(where: { id in candidateQueue.contains { $0.id == id } })
                 ?? candidateQueue.last?.id) : nil
-        let resumeID = settings.queueMode == .shuffle
+        let resumeID = replayingHistory ? historicalTargetID : settings.queueMode == .shuffle
             ? ((isRecovering || (waitingForAlbums && displayedFrame == nil) ? nil : preservedID) ?? shuffleCycle.pendingIDs().first ?? completedFrameID)
             : identityToPreserve
         // Reopening a finished non-repeating slideshow shows its final photo
@@ -315,10 +333,15 @@ final class PlaybackViewModel: ObservableObject {
         })
         let candidateIDs = Set(candidateQueue.map(\.id))
         decodedImageSizes = decodedImageSizes.filter { candidateIDs.contains($0.key) && !changedSizes.contains($0.key) }
-        replayingHistory = false
-        queue = candidateQueue
-        queueCount = queue.count
-        currentIndex = candidateIndex
+        futureQueue = candidateQueue
+        if replayingHistory, let position = navigationHistory.current {
+            queue = position.queue.compactMap { availableItems[$0.id] }
+            currentIndex = PlaybackQueueIdentity.index(for: resumeID, in: queue, fallbackIndex: position.currentIndex)
+        } else {
+            queue = candidateQueue
+            currentIndex = candidateIndex
+        }
+        queueCount = availableItems.count
         recoveryStartIndex = nil
         let readableIDs = Set(candidateQueue.map(\.id))
         if displayedFrame?.layoutAssets.contains(where: { !readableIDs.contains($0.id) }) == true {
@@ -360,7 +383,7 @@ final class PlaybackViewModel: ObservableObject {
             if needsCompanionRepair { scheduleCompanionRecovery(generation: loadGeneration) }
             // Keep the current visual frame and its transition route intact;
             // only the future queue may have changed underneath it.
-            navigationHistory.reset(to: currentPosition)
+            if navigationHistory.positions.isEmpty { navigationHistory.reset(to: currentPosition) }
             startTimer()
             return
         }
@@ -374,7 +397,6 @@ final class PlaybackViewModel: ObservableObject {
         pendingLayoutRefresh = false
         loadGeneration &+= 1
         let generation = loadGeneration
-        navigationHistory = PlaybackNavigationHistory()
 
         guard !queue.isEmpty else {
             pendingFrameReload = false
@@ -391,7 +413,7 @@ final class PlaybackViewModel: ObservableObject {
         guard playbackAllowed else { return }
         await loadCurrent(generation: generation, transitionSeed: 1, gestureDirection: 0)
         guard !Task.isCancelled, loadGeneration == generation else { return }
-        if displayedFrame != nil, queue.indices.contains(currentIndex) {
+        if displayedFrame != nil, queue.indices.contains(currentIndex), navigationHistory.positions.isEmpty {
             navigationHistory.reset(to: currentPosition)
         }
         startTimer()
@@ -490,6 +512,21 @@ final class PlaybackViewModel: ObservableObject {
     @discardableResult
     func navigateByDisplayedGroup(direction: Int, gestureDirection: Int = 0) -> Bool {
         guard sessionActive, playbackAllowed, !pendingLayoutRefresh, !pendingFrameReload else { return false }
+        if let pendingDirection = pendingNavigationDirection {
+            // Coalesce repeated input while a new destination loads. Reversing
+            // cancels that one outstanding step instead of skipping the visible
+            // frame and moving an extra step through committed history.
+            guard direction.signum() != pendingDirection, let position = navigationHistory.current else { return false }
+            pendingNavigationDirection = nil
+            cancelTimer()
+            retryTask?.cancel()
+            loadTask?.cancel()
+            loadGeneration &+= 1
+            restoreHistoryPosition(position)
+            scheduleLoad(generation: loadGeneration, transitionSeed: UInt64.random(in: UInt64.min...UInt64.max),
+                         gestureDirection: gestureDirection)
+            return true
+        }
         // If the user is moving through frames that were already shown, replay
         // the recorded route before asking the current queue for a new target.
         // This is what keeps Back tied to playback history after a reshuffle.
@@ -499,6 +536,13 @@ final class PlaybackViewModel: ObservableObject {
 
         if settings.queueMode == .shuffle && direction > 0 {
             return advanceShuffle(gestureDirection: gestureDirection)
+        }
+
+        if direction > 0, settings.queueMode != .shuffle,
+           let id = queue.indices.contains(currentIndex) ? queue[currentIndex].id : currentAsset?.id,
+           let index = futureQueue.firstIndex(where: { $0.id == id }) {
+            queue = futureQueue
+            currentIndex = index
         }
 
         // Even a one-photo frame needs group-aware navigation: its previous
@@ -553,10 +597,7 @@ final class PlaybackViewModel: ObservableObject {
         if let currentAsset { previousIDs.append(currentAsset.id); if previousIDs.count > 30 { previousIDs.removeFirst() } }
 
         if let historicalPosition = navigationHistory.move(direction: direction) {
-            replayingHistory = true
-            queue = historicalPosition.queue
-            queueCount = queue.count
-            currentIndex = historicalPosition.currentIndex
+            restoreHistoryPosition(historicalPosition)
             let transitionSeed = UInt64.random(in: UInt64.min...UInt64.max)
             scheduleLoad(
                 generation: generation,
@@ -594,7 +635,9 @@ final class PlaybackViewModel: ObservableObject {
             )
             currentIndex = 0
         }
-        navigationHistory.append(currentPosition)
+        futureQueue = queue
+        replayingHistory = false
+        pendingNavigationDirection = direction.signum()
         scheduleLoad(
             generation: generation,
             transitionSeed: transitionSeed,
@@ -604,7 +647,7 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func advanceShuffle(gestureDirection: Int) -> Bool {
-        let byID = Dictionary(queue.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = availableItems
         var pending = shuffleCycle.pendingIDs()
         if pending.isEmpty {
             guard libraryIsComplete?(settings) ?? true else {
@@ -619,7 +662,7 @@ final class PlaybackViewModel: ObservableObject {
                 return false
             }
             let nextCycle = settings.shuffleEachLoop
-                ? QueueBuilder.buildNextCycle(queue, mode: .shuffle, previousIDs: shuffleCycle.lastGroupIDs,
+                ? QueueBuilder.buildNextCycle(shuffleCycle.orderedIDs.compactMap { byID[$0] }, mode: .shuffle, previousIDs: shuffleCycle.lastGroupIDs,
                                                shuffleSeed: Int.random(in: Int.min...Int.max))
                 : QueueBuilder.buildNextCycle(shuffleCycle.orderedIDs.compactMap { byID[$0] }, mode: .albumOrder,
                                                previousIDs: shuffleCycle.lastGroupIDs)
@@ -630,6 +673,7 @@ final class PlaybackViewModel: ObservableObject {
         queueCount = queue.count
         guard let id = pending.first, let index = queue.firstIndex(where: { $0.id == id }) else { return false }
         replayingHistory = false
+        pendingNavigationDirection = 1
         recoveryStartIndex = nil
         cancelTimer()
         retryTask?.cancel()
@@ -642,6 +686,15 @@ final class PlaybackViewModel: ObservableObject {
         scheduleLoad(generation: loadGeneration, transitionSeed: UInt64.random(in: UInt64.min...UInt64.max),
                      gestureDirection: gestureDirection)
         return true
+    }
+
+    private func restoreHistoryPosition(_ position: PlaybackHistoryPosition) {
+        let id = position.queue[position.currentIndex].id
+        replayingHistory = true
+        recoveryStartIndex = nil
+        queue = position.queue.compactMap { availableItems[$0.id] }
+        queueCount = availableItems.count
+        currentIndex = queue.firstIndex(where: { $0.id == id }) ?? 0
     }
 
     private var currentPosition: PlaybackHistoryPosition {
@@ -677,19 +730,16 @@ final class PlaybackViewModel: ObservableObject {
             if queue.indices.contains(currentIndex) { attemptedIDs.insert(queue[currentIndex].id) }
             guard sessionActive, playbackAllowed, !Task.isCancelled, loadGeneration == generation else { return }
             if await loadFrame(generation: generation, transitionSeed: transitionSeed, gestureDirection: gestureDirection) {
+                guard sessionActive, playbackAllowed, !Task.isCancelled, loadGeneration == generation else { return }
                 isRecovering = false
                 recoveryStartIndex = nil
                 errorMessage = nil
-                if settings.queueMode == .shuffle && !replayingHistory {
-                    if navigationHistory.positions.last != currentPosition {
-                        navigationHistory.append(currentPosition)
-                    }
-                } else if attempted > 0 || navigationHistory.positions.isEmpty {
-                    navigationHistory.reset(to: currentPosition)
-                }
                 return
             }
             guard sessionActive, playbackAllowed, !Task.isCancelled, loadGeneration == generation else { return }
+            // Historical destinations are exact. A temporary download failure
+            // must not silently substitute another photo and destroy the route.
+            if replayingHistory { break }
             attempted += 1
             guard attempted < queue.count else { break }
             if settings.queueMode == .shuffle && !replayingHistory {
@@ -711,6 +761,7 @@ final class PlaybackViewModel: ObservableObject {
         pendingLayoutRefresh = false
         pendingFrameReload = false
         isRecovering = true
+        pendingNavigationDirection = nil
         errorMessage = "Photos are temporarily unavailable. Canvas will try again shortly."
         scheduleRecovery(generation: generation)
     }
@@ -871,6 +922,15 @@ final class PlaybackViewModel: ObservableObject {
             preservesIncompletePair: preservesIncompletePair
         )
         displayedImageIsPreview = isPreview
+        if !replayingHistory {
+            let current = navigationHistory.current
+            let sameDestination = current.map { $0.queue[$0.currentIndex].id == asset.id } ?? false
+            if !sameDestination {
+                if pendingNavigationDirection == -1 { navigationHistory.prepend(currentPosition) }
+                else { navigationHistory.append(currentPosition) }
+            }
+        }
+        pendingNavigationDirection = nil
         if settings.queueMode == .shuffle && !replayingHistory {
             shuffleCycle.recordDisplayed(assets.map(\.id))
             cycleStore?.save(shuffleCycle)

@@ -1506,3 +1506,274 @@ final class InitialPortraitPairingTests: XCTestCase {
         XCTAssertFalse(model.displayedFrame?.preservesIncompletePair ?? true)
     }
 }
+
+
+@MainActor
+final class StableNavigationTests: XCTestCase {
+    private func items(_ count: Int) -> [CanvasMediaItem] {
+        (0..<count).map { CanvasMediaItem(id: "route-\($0)", source: .applePhotos, kind: .photo,
+            creationDate: nil, filename: "\($0).jpg", isFavorite: false, pixelWidth: 200, pixelHeight: 100,
+            albumTitle: "Route", appleAsset: nil, localURL: nil, contentHash: nil) }
+    }
+
+    private func configuration(shuffle: Bool = true) -> CanvasSettings {
+        var value = CanvasSettings()
+        value.queueMode = shuffle ? .shuffle : .albumOrder
+        value.layout = .single
+        value.photoDuration = 1000
+        value.repeatEnabled = true
+        value.shuffleEachLoop = true
+        return value
+    }
+
+    private func seededStore(_ items: [CanvasMediaItem]) -> ShuffleCycleStore {
+        let suite = "canvas-route-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let store = ShuffleCycleStore(defaults: defaults)
+        store.save(ShuffleCycle(orderedIDs: items.map(\.id)))
+        return store
+    }
+
+    private func wait(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<300 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Navigation did not settle", file: file, line: line)
+    }
+
+    private func step(_ model: PlaybackViewModel, _ direction: Int, file: StaticString = #filePath, line: UInt = #line) async {
+        let frame = model.displayedFrame?.id
+        XCTAssertTrue(model.navigateByDisplayedGroup(direction: direction), file: file, line: line)
+        await wait({ model.displayedFrame?.id != frame || model.isRecovering }, file: file, line: line)
+    }
+
+    func testLibraryRefreshWhileBackPreservesForwardRouteAndSeenSet() async {
+        var assets = items(5)
+        let store = seededStore(assets)
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, cycleStore: store)
+        defer { model.stop() }
+        await model.reload()
+        await step(model, 1)
+        await step(model, -1)
+        XCTAssertEqual(model.currentAsset?.id, "route-0")
+        let seen = store.load()?.displayedIDs
+        assets += items(6).suffix(1)
+        await model.refreshLibrary()
+        await step(model, 1)
+        XCTAssertEqual(model.currentAsset?.id, "route-1", "Addition/refresh must not discard the saved forward destination")
+        XCTAssertEqual(store.load()?.displayedIDs, seen, "Replaying history must not consume unseen photos")
+        await step(model, 1)
+        XCTAssertEqual(model.currentAsset?.id, "route-2")
+    }
+
+    func testBackAtSessionStartThenForwardReturnsOriginalSlide() async {
+        for shuffle in [false, true] {
+            let assets = items(4)
+            let model = PlaybackViewModel(settings: configuration(shuffle: shuffle), mediaItems: { _ in assets },
+                imageLoader: { _, _ in UIImage() }, cycleStore: seededStore(assets))
+            await model.reload()
+            let first = model.currentAsset?.id
+            await step(model, -1)
+            XCTAssertEqual(model.currentAsset?.id, "route-3")
+            await step(model, 1)
+            XCTAssertEqual(model.currentAsset?.id, first, "Forward must undo Back at the first session boundary")
+            model.stop()
+        }
+    }
+
+    func testVisibleSlideEntersHistoryBeforeSlowOverlayMetadataCompletes() async {
+        let assets = items(4)
+        var release: CheckedContinuation<(caption: String?, placeName: String?), Never>?
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, overlayMetadataLoader: { item in
+                if item.id == "route-1", release == nil { return await withCheckedContinuation { release = $0 } }
+                return (nil, nil)
+            }, cycleStore: seededStore(assets))
+        defer { release?.resume(returning: (nil, nil)); model.stop() }
+        await model.reload()
+        await step(model, 1)
+        await wait { release != nil }
+        await step(model, -1)
+        XCTAssertEqual(model.currentAsset?.id, "route-0", "A visible B must already have A in its route")
+        release?.resume(returning: (nil, nil)); release = nil
+    }
+
+    func testRapidReverseCancelsUnpublishedDestinationWithoutSkippingVisibleSlide() async {
+        let assets = items(5)
+        var blocked = true
+        var continuations: [CheckedContinuation<UIImage?, Never>] = []
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets }, imageLoader: { item, _ in
+            if item.id == "route-2", blocked { return await withCheckedContinuation { continuations.append($0) } }
+            return UIImage()
+        }, cycleStore: seededStore(assets))
+        defer { for c in continuations { c.resume(returning: UIImage()) }; model.stop() }
+        await model.reload()
+        await step(model, 1)
+        XCTAssertTrue(model.next())
+        await wait { !continuations.isEmpty }
+        await step(model, -1)
+        XCTAssertEqual(model.currentAsset?.id, "route-1", "Reverse cancels the pending C destination back to visible B")
+        blocked = false
+        await step(model, 1)
+        XCTAssertEqual(model.currentAsset?.id, "route-2")
+        for c in continuations { c.resume(returning: UIImage()) }; continuations = []
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.currentAsset?.id, "route-2", "Canceled loads cannot change the route")
+    }
+
+    func testFailedHistoricalLoadWaitsForExactPhotoInsteadOfPickingAnother() async {
+        let assets = items(4)
+        var unavailable = Set<String>()
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
+            imageLoader: { item, _ in unavailable.contains(item.id) ? nil : UIImage() },
+            recoveryDelay: .milliseconds(40), cycleStore: seededStore(assets))
+        defer { model.stop() }
+        await model.reload()
+        await step(model, 1)
+        await step(model, 1)
+        unavailable = ["route-1"]
+        await step(model, -1)
+        XCTAssertEqual(model.currentAsset?.id, "route-2", "Keep C visible until historical B can be loaded")
+        XCTAssertTrue(model.isRecovering)
+        unavailable = []
+        await wait { model.currentAsset?.id == "route-1" && !model.isRecovering }
+        await step(model, 1)
+        XCTAssertEqual(model.currentAsset?.id, "route-2")
+    }
+
+    func testRouteSurvivesMoreThan64FramesAcrossMultipleShuffleCycles() async {
+        let assets = items(7)
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, cycleStore: seededStore(assets))
+        defer { model.stop() }
+        await model.reload()
+        var route = [model.currentAsset!.id]
+        for _ in 0..<75 { await step(model, 1); route.append(model.currentAsset!.id) }
+        for i in stride(from: route.count - 2, through: 0, by: -1) {
+            await step(model, -1)
+            XCTAssertEqual(model.currentAsset?.id, route[i], "Back must retrace completed shuffle cycles")
+        }
+        for expected in route.dropFirst() {
+            await step(model, 1)
+            XCTAssertEqual(model.currentAsset?.id, expected, "Forward must replay the same route, including prior cycle boundaries")
+        }
+    }
+
+    func testRapidHistoricalBackForwardAndLateLoadCannotChangeDestination() async {
+        let assets = items(4)
+        var blocked = false
+        var release: CheckedContinuation<UIImage?, Never>?
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets }, imageLoader: { item, _ in
+            if blocked && item.id == "route-1" { return await withCheckedContinuation { release = $0 } }
+            return UIImage()
+        }, cycleStore: seededStore(assets))
+        defer { release?.resume(returning: UIImage()); model.stop() }
+        await model.reload(); await step(model, 1); await step(model, 1)
+        blocked = true
+        XCTAssertTrue(model.previous())
+        await wait { release != nil }
+        await step(model, 1)
+        XCTAssertEqual(model.currentAsset?.id, "route-2")
+        blocked = false
+        release?.resume(returning: UIImage()); release = nil
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.currentAsset?.id, "route-2")
+        await step(model, -1)
+        XCTAssertEqual(model.currentAsset?.id, "route-1")
+    }
+
+    func testTimerAfterBackAndMetadataRefreshUsesSavedForwardDestination() async {
+        let assets = items(4)
+        var value = configuration()
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, cycleStore: seededStore(assets))
+        defer { model.stop() }
+        await model.reload(); await step(model, 1); await step(model, -1)
+        model.setPlaybackAllowed(false)
+        await model.refreshLibrary()
+        value.photoDuration = 1
+        await model.updateSettings(value)
+        model.setPlaybackAllowed(true)
+        await wait { model.currentAsset?.id != "route-0" }
+        model.togglePlaying()
+        XCTAssertEqual(model.currentAsset?.id, "route-1", "Timer and gestures must follow the same saved route")
+        await step(model, -1); XCTAssertEqual(model.currentAsset?.id, "route-0")
+        await step(model, 1); XCTAssertEqual(model.currentAsset?.id, "route-1")
+    }
+
+    func testRemovalPrunesOnlyDeletedDestinationsAndAdditionRemainsEligible() async {
+        for shuffle in [false, true] {
+            var assets = items(4)
+            let model = PlaybackViewModel(settings: configuration(shuffle: shuffle), mediaItems: { _ in assets },
+                imageLoader: { _, _ in UIImage() }, cycleStore: seededStore(assets))
+            await model.reload(); await step(model, 1); await step(model, 1)
+            await step(model, -1); await step(model, -1)
+            assets.removeAll { $0.id == "route-1" }
+            assets += items(5).suffix(1)
+            await model.refreshLibrary()
+            await step(model, 1); XCTAssertEqual(model.currentAsset?.id, "route-2")
+            await step(model, 1); XCTAssertEqual(model.currentAsset?.id, "route-3")
+            await step(model, 1); XCTAssertEqual(model.currentAsset?.id, "route-4", "New members must remain available after replaying an older queue snapshot")
+            model.stop()
+        }
+    }
+
+    func testNonRepeatingBoundaryStillAllowsStableManualBackForward() async {
+        let assets = items(2)
+        var value = configuration(); value.repeatEnabled = false
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, cycleStore: seededStore(assets))
+        defer { model.stop() }
+        await model.reload(); await step(model, 1)
+        XCTAssertFalse(model.next())
+        XCTAssertFalse(model.isPlaying)
+        await step(model, -1); XCTAssertEqual(model.currentAsset?.id, "route-0")
+        await model.refreshLibrary()
+        await step(model, 1); XCTAssertEqual(model.currentAsset?.id, "route-1")
+        XCTAssertFalse(model.next())
+    }
+
+
+    func testRefreshDuringHistoricalDownloadRetriesThatSameDestination() async {
+        let assets = items(4)
+        var available = true
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
+            imageLoader: { item, _ in item.id == "route-1" && !available ? nil : UIImage() },
+            recoveryDelay: .milliseconds(40), cycleStore: seededStore(assets))
+        defer { model.stop() }
+        await model.reload(); await step(model, 1); await step(model, 1)
+        available = false
+        await step(model, -1)
+        await model.refreshLibrary()
+        XCTAssertEqual(model.currentAsset?.id, "route-2")
+        XCTAssertTrue(model.isRecovering)
+        available = true
+        await wait { model.currentAsset?.id == "route-1" && !model.isRecovering }
+        await step(model, 1); XCTAssertEqual(model.currentAsset?.id, "route-2")
+    }
+
+    func testPortraitPairsRetainBothTilesAcrossRefreshAndReverse() async {
+        let portraits = items(6).map { old in
+            CanvasMediaItem(id: old.id, source: .applePhotos, kind: .photo,
+                creationDate: nil, filename: old.filename, isFavorite: false, pixelWidth: 100, pixelHeight: 200,
+                albumTitle: "Route", appleAsset: nil, localURL: nil, contentHash: nil)
+        }
+        var value = configuration(); value.layout = .automatic
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 200)).image { _ in UIColor.blue.setFill(); UIRectFill(CGRect(x: 0, y: 0, width: 100, height: 200)) }
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in portraits },
+            imageLoader: { _, _ in image }, cycleStore: seededStore(portraits))
+        defer { model.stop() }
+        model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+        await model.reload(); XCTAssertEqual(model.layoutAssets.map(\.id), ["route-0", "route-1"])
+        await step(model, 1); XCTAssertEqual(model.layoutAssets.map(\.id), ["route-2", "route-3"])
+        await step(model, -1)
+        await model.refreshLibrary()
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["route-0", "route-1"])
+        await step(model, 1); XCTAssertEqual(model.layoutAssets.map(\.id), ["route-2", "route-3"])
+        await step(model, 1); XCTAssertEqual(model.layoutAssets.map(\.id), ["route-4", "route-5"])
+    }
+
+}

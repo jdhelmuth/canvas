@@ -1210,7 +1210,9 @@ struct PlaybackHistoryPosition: Equatable {
 }
 
 struct PlaybackNavigationHistory {
-    static let defaultMaximumEntries = 64
+    // A session's route must not turn into queue guesses after 64 frames.
+    // Array storage is shared by positions from the same queue/cycle.
+    static let defaultMaximumEntries = Int.max
 
     private(set) var positions: [PlaybackHistoryPosition] = []
     private(set) var cursor = -1
@@ -1218,6 +1220,32 @@ struct PlaybackNavigationHistory {
 
     init(maximumEntries: Int = Self.defaultMaximumEntries) {
         self.maximumEntries = max(1, maximumEntries)
+    }
+
+    var current: PlaybackHistoryPosition? {
+        positions.indices.contains(cursor) ? positions[cursor] : nil
+    }
+
+    /// Back beyond the known route extends its beginning, preserving the
+    /// original frame as the next forward destination.
+    mutating func prepend(_ position: PlaybackHistoryPosition) {
+        positions.insert(position, at: 0)
+        cursor = 0
+        if positions.count > maximumEntries { positions.removeLast() }
+    }
+
+    /// Membership changes remove inaccessible destinations, not the route
+    /// through surviving photos. Queue snapshots are filtered lazily on replay.
+    mutating func retainAvailableItems(_ ids: Set<String>) {
+        let oldCursor = cursor
+        var nextCursor = -1
+        positions = positions.enumerated().compactMap { index, position in
+            guard position.queue.indices.contains(position.currentIndex),
+                  ids.contains(position.queue[position.currentIndex].id) else { return nil }
+            if index <= oldCursor { nextCursor += 1 }
+            return position
+        }
+        cursor = positions.isEmpty ? -1 : max(0, nextCursor)
     }
 
     func canMove(direction: Int) -> Bool {
