@@ -71,6 +71,7 @@ final class PlaybackViewModel: ObservableObject {
     // A destination that has not published a frame is not replayable history.
     // Opposite input cancels it back to the last committed route position.
     private var pendingNavigationDirection: Int?
+    private var unpublishedRetryPosition: PlaybackHistoryPosition?
     private var configured = false
     private var currentMediaDuration: Double = 0
     private var playbackAllowed = true
@@ -188,6 +189,7 @@ final class PlaybackViewModel: ObservableObject {
         navigationHistory = PlaybackNavigationHistory()
         availableItems = [:]
         pendingNavigationDirection = nil
+        unpublishedRetryPosition = nil
         mediaItems = nil
         libraryIsComplete = nil
         imageLoader = nil
@@ -256,10 +258,14 @@ final class PlaybackViewModel: ObservableObject {
         if rebuildQueue {
             navigationHistory = PlaybackNavigationHistory()
             pendingNavigationDirection = nil
+            unpublishedRetryPosition = nil
             replayingHistory = false
         } else {
             navigationHistory.retainAvailableItems(Set(availableItems.keys))
             if let historicalTargetID, availableItems[historicalTargetID] == nil { replayingHistory = false }
+        }
+        if let position = unpublishedRetryPosition, availableItems[position.queue[position.currentIndex].id] == nil {
+            unpublishedRetryPosition = nil
         }
         let queueCurrentAssetID = queue.indices.contains(currentIndex) ? queue[currentIndex].id : nil
         let displayedAssetID = displayedFrame?.asset.id
@@ -527,6 +533,19 @@ final class PlaybackViewModel: ObservableObject {
                          gestureDirection: gestureDirection)
             return true
         }
+        if direction < 0, isRecovering, !navigationHistory.canMove(direction: -1),
+           let position = navigationHistory.current {
+            // A failed first forward step has no previous published entry.
+            // Recover the retained frame, keeping the failed target available
+            // for the next forward attempt rather than wrapping to another item.
+            cancelTimer()
+            retryTask?.cancel()
+            loadTask?.cancel()
+            loadGeneration &+= 1
+            restoreHistoryPosition(position)
+            scheduleLoad(generation: loadGeneration, transitionSeed: 1, gestureDirection: gestureDirection)
+            return true
+        }
         // If the user is moving through frames that were already shown, replay
         // the recorded route before asking the current queue for a new target.
         // This is what keeps Back tied to playback history after a reshuffle.
@@ -534,6 +553,13 @@ final class PlaybackViewModel: ObservableObject {
             return advance(direction: direction, gestureDirection: gestureDirection)
         }
 
+        if direction > 0, settings.queueMode != .shuffle, let position = unpublishedRetryPosition {
+            let id = position.queue[position.currentIndex].id
+            if let index = futureQueue.firstIndex(where: { $0.id == id }) {
+                queue = futureQueue
+                return advance(direction: direction, targetIndex: index, gestureDirection: gestureDirection)
+            }
+        }
         if settings.queueMode == .shuffle && direction > 0 {
             return advanceShuffle(gestureDirection: gestureDirection)
         }
@@ -754,6 +780,9 @@ final class PlaybackViewModel: ObservableObject {
             }
         }
         guard sessionActive, !Task.isCancelled, loadGeneration == generation else { return }
+        if !replayingHistory, pendingNavigationDirection != nil, queue.indices.contains(firstAttemptIndex) {
+            unpublishedRetryPosition = PlaybackHistoryPosition(queue: queue, currentIndex: firstAttemptIndex)
+        }
         if let currentAsset, let retainedIndex = queue.firstIndex(where: { $0.id == currentAsset.id }) {
             currentIndex = retainedIndex
         }
@@ -930,6 +959,7 @@ final class PlaybackViewModel: ObservableObject {
                 else { navigationHistory.append(currentPosition) }
             }
         }
+        if !replayingHistory, pendingNavigationDirection != nil { unpublishedRetryPosition = nil }
         pendingNavigationDirection = nil
         if settings.queueMode == .shuffle && !replayingHistory {
             shuffleCycle.recordDisplayed(assets.map(\.id))

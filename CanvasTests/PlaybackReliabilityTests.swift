@@ -1598,6 +1598,8 @@ final class StableNavigationTests: XCTestCase {
         await wait { release != nil }
         await step(model, -1)
         XCTAssertEqual(model.currentAsset?.id, "route-0", "A visible B must already have A in its route")
+        await step(model, 1)
+        XCTAssertEqual(model.currentAsset?.id, "route-1", "Forward must replay visible B even if its metadata never finished")
         release?.resume(returning: (nil, nil)); release = nil
     }
 
@@ -1774,6 +1776,38 @@ final class StableNavigationTests: XCTestCase {
         XCTAssertEqual(model.layoutAssets.map(\.id), ["route-0", "route-1"])
         await step(model, 1); XCTAssertEqual(model.layoutAssets.map(\.id), ["route-2", "route-3"])
         await step(model, 1); XCTAssertEqual(model.layoutAssets.map(\.id), ["route-4", "route-5"])
+    }
+
+
+    func testInitialShuffleFixesUnvisitedOrderForTimerGesturesAndRefreshes() async {
+        var assets = items(24)
+        let store = seededStore([]) // Exercise the real initial shuffle, not a preloaded order.
+        var value = configuration(); value.shuffleEachLoop = false; value.repeatEnabled = false
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, cycleStore: store)
+        defer { model.stop() }
+        await model.reload()
+        let initialOrder = store.load()!.orderedIDs
+        XCTAssertEqual(Set(initialOrder), Set(assets.map(\.id)))
+        XCTAssertEqual(initialOrder.count, assets.count)
+        XCTAssertEqual(model.currentAsset?.id, initialOrder[0])
+        for index in 1..<initialOrder.count {
+            assets.reverse() // Photos may enumerate the same members in another order.
+            await model.refreshLibrary()
+            XCTAssertEqual(store.load()?.orderedIDs, initialOrder, "Refresh cannot reshuffle future, unvisited photos")
+            if index == 2 {
+                value.photoDuration = 1; await model.updateSettings(value)
+                await wait { model.currentAsset?.id == initialOrder[index] }
+                value.photoDuration = 1000; await model.updateSettings(value)
+            } else { await step(model, 1) }
+            XCTAssertEqual(model.currentAsset?.id, initialOrder[index])
+            if index.isMultiple(of: 4) {
+                await step(model, -1); XCTAssertEqual(model.currentAsset?.id, initialOrder[index - 1])
+                await step(model, 1); XCTAssertEqual(model.currentAsset?.id, initialOrder[index])
+            }
+        }
+        XCTAssertFalse(model.next())
+        XCTAssertEqual(store.load()?.displayedIDs, Set(initialOrder))
     }
 
 }

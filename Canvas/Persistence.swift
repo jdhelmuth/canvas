@@ -178,6 +178,9 @@ final class AppStore: ObservableObject {
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-home") {
             settingsStore.settings.hasCompletedOnboarding = true
         }
+        if ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation") {
+            settingsStore.settings.photoDuration = 600
+        }
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-minute-duration") {
             settingsStore.settings.hasCompletedOnboarding = true
             settingsStore.settings.photoDuration = 60

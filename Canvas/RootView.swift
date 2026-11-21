@@ -633,7 +633,11 @@ struct LibraryHomeView: View {
 
     private func albumCard(_ album: AlbumReference) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            AlbumThumbnail(album: album, previewSeed: previewSeed, isLandscapeDevice: deviceIsLandscape).frame(maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+            // Cropped decorative images must not intercept Start taps outside
+            // their visible tile bounds (clipping does not clip hit testing).
+            AlbumThumbnail(album: album, previewSeed: previewSeed, isLandscapeDevice: deviceIsLandscape)
+                .frame(maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+                .allowsHitTesting(false)
             Text(album.title).font(.headline).lineLimit(1)
             Text(albumCardDetail(album)).font(.caption).foregroundStyle(.secondary)
             if album.source == .googlePhotos {

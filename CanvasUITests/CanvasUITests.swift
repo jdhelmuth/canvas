@@ -14,6 +14,49 @@ final class CanvasUITests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testStartSlideshowKeepsPhotoIdentityThroughBackForwardAndForeground() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-home", "--canvas-ui-navigation"]
+        app.launch()
+        XCTAssertTrue(app.buttons["choose-albums-empty-state"].waitForExistence(timeout: 5))
+        app.buttons["choose-albums-empty-state"].tap()
+        for title in ["Landscapes", "Cityscapes"] {
+            XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 5))
+            app.staticTexts[title].tap()
+        }
+        app.buttons["Done"].tap()
+        let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Start your frame")).firstMatch
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        let state = app.staticTexts["fixture-player-state"]
+        XCTAssertTrue(state.waitForExistence(timeout: 10))
+        func asset() -> String {
+            state.label.split(separator: ";").first(where: { $0.hasPrefix("asset=") }).map { String($0.dropFirst(6)) } ?? "none"
+        }
+        func waitFor(_ expected: String) {
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in asset() == expected }, object: nil)], timeout: 8), .completed)
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in asset() != "none" }, object: nil)], timeout: 10), .completed)
+        let first = asset()
+        let window = app.windows.firstMatch
+        let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        right.press(forDuration: 0.05, thenDragTo: left)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in asset() != first && asset() != "none" }, object: nil)], timeout: 8), .completed)
+        let second = asset()
+        for _ in 0..<3 {
+            left.press(forDuration: 0.05, thenDragTo: right); waitFor(first)
+            right.press(forDuration: 0.05, thenDragTo: left); waitFor(second)
+        }
+        left.press(forDuration: 0.05, thenDragTo: right); waitFor(first)
+        XCUIDevice.shared.press(.home); app.activate(); waitFor(first)
+        right.press(forDuration: 0.05, thenDragTo: left); waitFor(second)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "Same second photo after reverse and foreground"; shot.lifetime = .keepAlways; add(shot)
+    }
+
     private func assertHomeReady(_ app: XCUIApplication) {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: app.buttons["settings"])
         let result = XCTWaiter.wait(for: [ready], timeout: 5)

@@ -54,8 +54,9 @@ struct PlayerView: View {
                 if fixtureFirstGroupCount == 0, let frame { fixtureFirstGroupCount = frame.layoutAssets.count }
             }
             .overlay(alignment: .bottom) {
-                if ProcessInfo.processInfo.arguments.contains("--canvas-simulator-album-additions") {
-                    Text("firstGroup=\(fixtureFirstGroupCount);group=\(model.layoutAssets.count);index=\(model.currentIndex);queue=\(model.queueCount);frame=\(model.displayedFrame?.id.uuidString ?? "none");seen=\(ShuffleCycleStore().load()?.displayedIDs.count ?? 0);warning=\(playbackStatusMessage == nil ? 0 : 1);checking=\(store.library.checkingAlbums ? 1 : 0);resolved=\(store.library.selectionsAreResolved(store.settings.selectedAlbums) ? 1 : 0);settingsWarning=\(store.library.selectionWarning(for: store.settings.selectedAlbums) == nil ? 0 : 1)")
+                if ProcessInfo.processInfo.arguments.contains("--canvas-simulator-album-additions")
+                    || ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation") {
+                    Text("asset=\(model.currentAsset?.id ?? "none");firstGroup=\(fixtureFirstGroupCount);group=\(model.layoutAssets.count);index=\(model.currentIndex);queue=\(model.queueCount);frame=\(model.displayedFrame?.id.uuidString ?? "none");seen=\(ShuffleCycleStore().load()?.displayedIDs.count ?? 0);warning=\(playbackStatusMessage == nil ? 0 : 1);checking=\(store.library.checkingAlbums ? 1 : 0);resolved=\(store.library.selectionsAreResolved(store.settings.selectedAlbums) ? 1 : 0);settingsWarning=\(store.library.selectionWarning(for: store.settings.selectedAlbums) == nil ? 0 : 1)")
                         .font(.caption2).padding().background(.white).foregroundStyle(.black)
                         .accessibilityIdentifier("fixture-player-state")
                 }
