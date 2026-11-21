@@ -1229,7 +1229,7 @@ struct PlaybackNavigationHistory {
     /// Back beyond the known route extends its beginning, preserving the
     /// original frame as the next forward destination.
     mutating func prepend(_ position: PlaybackHistoryPosition) {
-        positions.insert(position, at: 0)
+        positions.insert(sharingQueue(position, with: positions.first), at: 0)
         cursor = 0
         if positions.count > maximumEntries { positions.removeLast() }
     }
@@ -1263,7 +1263,7 @@ struct PlaybackNavigationHistory {
         if cursor + 1 < positions.count {
             positions.removeSubrange((cursor + 1)..<positions.count)
         }
-        positions.append(position)
+        positions.append(sharingQueue(position, with: positions.last))
         cursor = positions.count - 1
 
         let overflow = positions.count - maximumEntries
@@ -1271,6 +1271,14 @@ struct PlaybackNavigationHistory {
             positions.removeFirst(overflow)
             cursor -= overflow
         }
+    }
+
+    private func sharingQueue(_ position: PlaybackHistoryPosition, with neighbor: PlaybackHistoryPosition?) -> PlaybackHistoryPosition {
+        // History uses the ordered identities; replay resolves current metadata
+        // from availableItems. Share the array instead of retaining a full
+        // independently rebuilt shuffle queue for every visited frame.
+        guard let neighbor, neighbor.queue == position.queue else { return position }
+        return PlaybackHistoryPosition(queue: neighbor.queue, currentIndex: position.currentIndex)
     }
 
     mutating func move(direction: Int) -> PlaybackHistoryPosition? {

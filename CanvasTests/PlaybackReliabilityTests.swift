@@ -1646,6 +1646,31 @@ final class StableNavigationTests: XCTestCase {
         XCTAssertEqual(model.currentAsset?.id, "route-2")
     }
 
+    func testLargeSessionSharesIdenticalQueueStorageWithoutLosingRoute() {
+        var history = PlaybackNavigationHistory()
+        for index in 0..<1301 {
+            // Match advanceShuffle: a fresh array is built from ordered IDs.
+            history.append(PlaybackHistoryPosition(queue: items(1301), currentIndex: index))
+        }
+        XCTAssertEqual(history.positions.count, 1301)
+        history.positions[0].queue.withUnsafeBufferPointer { original in
+            for position in history.positions {
+                position.queue.withUnsafeBufferPointer { buffer in
+                    XCTAssertEqual(buffer.baseAddress, original.baseAddress,
+                                   "Do not retain 1,301 full queue copies for one cycle")
+                }
+            }
+        }
+        for index in stride(from: 1299, through: 0, by: -1) {
+            XCTAssertEqual(history.move(direction: -1)?.currentIndex, index)
+        }
+        let reversed = Array(items(1301).reversed())
+        history.prepend(PlaybackHistoryPosition(queue: reversed, currentIndex: 0))
+        XCTAssertEqual(history.current?.queue.first?.id, "route-1300")
+        XCTAssertEqual(history.move(direction: 1)?.queue.first?.id, "route-0",
+                       "A different cycle keeps its own order")
+    }
+
     func testRouteSurvivesMoreThan64FramesAcrossMultipleShuffleCycles() async {
         let assets = items(7)
         let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
