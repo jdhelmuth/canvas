@@ -1804,6 +1804,61 @@ final class StableNavigationTests: XCTestCase {
     }
 
 
+    func testAlbumAdditionWhileBackPreservesPortraitPairFutureOrderAndFullCycle() async {
+        for additionCount in [1, 3] {
+            let portraits = items(8 + additionCount).map { old in
+                CanvasMediaItem(id: old.id, source: .applePhotos, kind: .photo,
+                    creationDate: nil, filename: old.filename, isFavorite: false, pixelWidth: 100, pixelHeight: 200,
+                    albumTitle: "Route", appleAsset: nil, localURL: nil, contentHash: nil)
+            }
+            var assets = Array(portraits.prefix(8))
+            let store = seededStore(assets)
+            let originalOrder = assets.map(\.id)
+            var value = configuration(); value.layout = .automatic; value.repeatEnabled = false
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 200)).image { _ in
+                UIColor.blue.setFill(); UIRectFill(CGRect(x: 0, y: 0, width: 100, height: 200))
+            }
+            let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
+                imageLoader: { _, _ in image }, cycleStore: store)
+            model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+            await model.reload()
+            XCTAssertEqual(model.layoutAssets.map(\.id), ["route-0", "route-1"])
+            await step(model, 1)
+            let secondPair = model.layoutAssets.map(\.id)
+            XCTAssertEqual(secondPair, ["route-2", "route-3"])
+            await step(model, -1)
+            let retainedFrame = model.displayedFrame?.id
+            let alreadyDisplayed = store.load()!.displayedIDs
+
+            // A membership update may enumerate existing assets in a new order.
+            assets = Array(portraits.reversed())
+            await model.refreshLibrary()
+            XCTAssertEqual(model.displayedFrame?.id, retainedFrame, "Adding photos must not interrupt the visible pair")
+            XCTAssertNil(model.errorMessage)
+            XCTAssertEqual(store.load()?.displayedIDs, alreadyDisplayed)
+            let reconciledOrder = store.load()!.orderedIDs
+            XCTAssertEqual(Array(reconciledOrder.prefix(8)), originalOrder,
+                           "Already-selected unvisited photos retain their initial order")
+            XCTAssertEqual(Set(reconciledOrder.suffix(additionCount)), Set(portraits.suffix(additionCount).map(\.id)))
+            await step(model, 1)
+            XCTAssertEqual(model.layoutAssets.map(\.id), secondPair, "Forward must replay the exact same ordered pair")
+            XCTAssertEqual(store.load()?.displayedIDs, alreadyDisplayed, "Manual replay does not advance cycle coverage")
+
+            var covered = alreadyDisplayed
+            for start in stride(from: 4, to: reconciledOrder.count, by: 2) {
+                await step(model, 1)
+                let actual = model.layoutAssets.map(\.id)
+                XCTAssertEqual(actual, Array(reconciledOrder.dropFirst(start).prefix(2)))
+                XCTAssertTrue(covered.isDisjoint(with: actual), "No early repeat before every old and added photo appears")
+                covered.formUnion(actual)
+                XCTAssertEqual(store.load()?.displayedIDs, covered)
+            }
+            XCTAssertEqual(covered, Set(portraits.map(\.id)))
+            XCTAssertFalse(model.next(), "The full cycle includes additions before the non-repeating session ends")
+            model.stop()
+        }
+    }
+
     func testInitialShuffleFixesUnvisitedOrderForTimerGesturesAndRefreshes() async {
         var assets = items(24)
         let store = seededStore([]) // Exercise the real initial shuffle, not a preloaded order.

@@ -19,10 +19,11 @@ The durable shuffle cycle, selected albums, settings format, portrait grouping, 
 ## Validation
 
 - The original build-84 playback implementation fails four of the first five native regression cases (ten assertions): refresh/forward replay, backward session boundary, rapid reversal of an unpublished destination, and failed historical downloads.
-- All fourteen new native regressions and 51 existing playback/shuffle/portrait/state checks pass after preserving the existing paused-rotation recovery behavior.
+- All fifteen new native regressions and 51 existing playback/shuffle/portrait/state checks pass after preserving the existing paused-rotation recovery behavior.
 - The fresh-start regression begins with an empty cycle store, captures all 24 shuffled IDs at initialization, changes provider enumeration order repeatedly, and verifies that both timer and gestures follow that same unvisited sequence. Existing saved cycles continue from their durable progress; completed loops retain the user's repeat/shuffle-each-loop preference.
 - A real UI regression selects two included albums, taps Start, revisits the same first and second photos three times, backgrounds/foregrounds the app, and verifies the same forward photo again. It exposed cropped decorative album thumbnails intercepting Start taps; disabling hit testing on those previews fixes the issue without a layout change.
 - A 1,301-photo storage regression verifies that a full cycle retains one shared queue array while preserving every route position and distinct next-cycle order.
+- A combined synthetic album regression goes Back from a portrait pair, adds one or three photos with reordered enumeration, then verifies the exact same Forward pair, retained frame and coverage, unchanged unvisited order, and every addition before cycle completion.
 - Host-side Swift execution also proves the former 64-entry cutoff: baseline retains only 63 backward destinations out of 79; the patch retains all 79.
 - The full native aggregate and unsigned Release build are recorded in the local task evidence directory. No physical iPad or iCloud validation is implied by simulator tests.
 
