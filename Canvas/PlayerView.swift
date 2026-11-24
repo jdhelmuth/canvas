@@ -53,9 +53,15 @@ struct PlayerView: View {
             .onReceive(model.$displayedFrame) { frame in
                 if fixtureFirstGroupCount == 0, let frame { fixtureFirstGroupCount = frame.layoutAssets.count }
             }
+            .overlay(alignment: .top) {
+                if ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-manual") {
+                    SimulatorCrossfadeControls(currentID: model.currentAsset?.id)
+                }
+            }
             .overlay(alignment: .bottom) {
                 if ProcessInfo.processInfo.arguments.contains("--canvas-simulator-album-additions")
-                    || ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation") {
+                    || ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation")
+                    || ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
                     Text("asset=\(model.currentAsset?.id ?? "none");firstGroup=\(fixtureFirstGroupCount);group=\(model.layoutAssets.count);index=\(model.currentIndex);queue=\(model.queueCount);frame=\(model.displayedFrame?.id.uuidString ?? "none");seen=\(ShuffleCycleStore().load()?.displayedIDs.count ?? 0);warning=\(playbackStatusMessage == nil ? 0 : 1);checking=\(store.library.checkingAlbums ? 1 : 0);resolved=\(store.library.selectionsAreResolved(store.settings.selectedAlbums) ? 1 : 0);settingsWarning=\(store.library.selectionWarning(for: store.settings.selectedAlbums) == nil ? 0 : 1)")
                         .font(.caption2).padding().background(.white).foregroundStyle(.black)
                         .accessibilityIdentifier("fixture-player-state")
@@ -422,8 +428,21 @@ struct PlayerView: View {
         // effects. A transition can move this layer, but it can never feed a
         // partial proposal back into the pair's HStack geometry.
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        // Fade the completed photo + backdrop as one surface. Distributing
+        // opacity to their individual children lets the dark backdrop show
+        // through the photo even over an opaque outgoing frame.
+        .compositingGroup()
         .modifier(CanvasTransitionModifier(state: visualState))
         .clipped()
+        .transition(activeTransitionStyle == .crossfade ? .identity : .opacity)
+        .transaction { transaction in
+            if role == .outgoing && activeTransitionStyle == .crossfade {
+                // This layer is the already-visible backing frame, not a new
+                // image to fade in when SwiftUI inserts the outgoing branch.
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
     }
 
     @ViewBuilder
@@ -528,6 +547,19 @@ struct PlayerView: View {
 
     private func present(_ frame: PlaybackViewModel.DisplayedFrame?) {
         guard frame?.id != presentedFrame?.id else { return }
+
+        if let frame, let current = presentedFrame,
+           frame.isLayoutRefresh, current.asset.id == frame.asset.id,
+           current.layoutAssets.map(\.id) == frame.layoutAssets.map(\.id),
+           outgoingFrame != nil, activeTransitionStyle == .crossfade {
+            // A sharper decode of this same slide is not a new transition.
+            // Keep the backing frame and completion clock while upgrading its
+            // pixels; removing that backing midway can expose a dark canvas.
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { presentedFrame = frame }
+            return
+        }
         transitionCompletionTask?.cancel()
 
         guard let frame else {
@@ -579,13 +611,13 @@ struct PlayerView: View {
             return
         }
 
-        let frameID = frame.id
+        let assetID = frame.asset.id
         withAnimation(.easeInOut(duration: duration)) {
             transitionProgress = 1
         }
         transitionCompletionTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(duration + 0.1))
-            guard !Task.isCancelled, presentedFrame?.id == frameID else { return }
+            guard !Task.isCancelled, presentedFrame?.asset.id == assetID else { return }
             finishFrameTransition()
         }
     }

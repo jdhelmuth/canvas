@@ -1610,7 +1610,9 @@ enum CanvasFrameTransitionGeometry {
         case .cut:
             return .init(opacity: incoming ? 1 : 0)
         case .crossfade:
-            return .init(opacity: incoming ? Double(progress) : Double(remaining))
+            // Source-over compositing needs an opaque backing image. Fading
+            // both layers exposes the black canvas halfway through the fade.
+            return .init(opacity: incoming ? Double(progress) : 1)
         case .slideLeft:
             return .init(offset: CGSize(width: incoming ? canvasSize.width * remaining : -canvasSize.width * progress, height: 0))
         case .slideRight:

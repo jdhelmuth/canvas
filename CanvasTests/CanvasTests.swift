@@ -295,6 +295,21 @@ final class CanvasTests: XCTestCase {
         }
     }
 
+    func testCrossfadeCompositeNeverExposesBlackCanvas() {
+        for step in 0...100 {
+            let progress = CGFloat(step) / 100
+            let incoming = CanvasFrameTransitionGeometry.state(
+                style: .crossfade, role: .incoming, progress: progress, canvasSize: .init(width: 1024, height: 768)
+            )
+            let outgoing = CanvasFrameTransitionGeometry.state(
+                style: .crossfade, role: .outgoing, progress: progress, canvasSize: .init(width: 1024, height: 768)
+            )
+            let covered = incoming.opacity + outgoing.opacity * (1 - incoming.opacity)
+            XCTAssertEqual(covered, 1, accuracy: 0.0001)
+            XCTAssertEqual(incoming.opacity, Double(progress), accuracy: 0.0001)
+        }
+    }
+
     func testCrossfadeNeverTranslatesOrScalesPairedFrame() {
         let canvasSize = CGSize(width: 1194, height: 834)
 

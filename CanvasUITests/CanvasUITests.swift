@@ -57,6 +57,129 @@ final class CanvasUITests: XCTestCase {
         shot.name = "Same second photo after reverse and foreground"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    private func startCrossfade(_ extraArguments: [String] = []) -> XCUIApplication {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-home", "--canvas-ui-crossfade"] + extraArguments
+        app.launch()
+        XCTAssertTrue(app.buttons["choose-albums-empty-state"].waitForExistence(timeout: 5))
+        app.buttons["choose-albums-empty-state"].tap()
+        app.staticTexts["Landscapes"].tap(); app.buttons["Done"].tap()
+        let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Start your frame")).firstMatch
+        XCTAssertTrue(start.waitForExistence(timeout: 5)); start.tap()
+        XCTAssertTrue(app.staticTexts["fixture-player-state"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.buttons["close-slideshow"])], timeout: 5), .completed)
+        return app
+    }
+
+    private func renderedPixel(_ shot: XCUIScreenshot, y: Double) throws -> [Double] {
+        let cg = try XCTUnwrap(shot.image.cgImage)
+        let crop = try XCTUnwrap(cg.cropping(to: CGRect(x: cg.width / 2 - 10, y: Int(Double(cg.height) * y) - 10, width: 20, height: 20)))
+        var rgba = [UInt8](repeating: 0, count: 4)
+        let context = try XCTUnwrap(CGContext(data: &rgba, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return rgba.prefix(3).map { Double($0) / 255 }
+    }
+
+    private func assertRenderedCrossfade(_ app: XCUIApplication) throws {
+        var values: [Double] = []
+        var markers: [[Double]] = []
+        var darkest: XCUIScreenshot?
+        let end = Date().addingTimeInterval(9)
+        while Date() < end {
+            let shot = XCUIScreen.main.screenshot()
+            let light = try renderedPixel(shot, y: 0.5).reduce(0, +) / 3
+            if light < (values.min() ?? 2) { darkest = shot }
+            values.append(light)
+            markers.append(try renderedPixel(shot, y: 0.3))
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        if let darkest { let a = XCTAttachment(screenshot: darkest); a.name = "Darkest actual crossfade frame"; a.lifetime = .keepAlways; add(a) }
+        let a = XCTAttachment(string: "brightness=\(values); markers=\(markers); state=\(app.staticTexts["fixture-player-state"].label)")
+        a.name = "Rendered crossfade samples"; a.lifetime = .keepAlways; add(a)
+        XCTAssertGreaterThan(values.count, 10)
+        XCTAssertGreaterThan(values.min() ?? 0, 0.94, "White photos must stay white throughout crossfade")
+        XCTAssertTrue(markers.contains { $0[0] > 0.12 && $0[0] < 0.88 && $0[1] > 0.12 && $0[1] < 0.88 && $0[2] > 0.94 }, "Actual cyan/magenta pixels must blend, not cut abruptly between photos")
+    }
+
+    func testCrossfadeKeepsActualPixelsVisibleThroughStartAndAutomaticAdvances() throws {
+        try assertRenderedCrossfade(startCrossfade())
+    }
+
+    func testCrossfadeOverlappingTimerTransitionsKeepActualPixelsVisible() throws {
+        try assertRenderedCrossfade(startCrossfade(["--canvas-ui-crossfade-overlap"]))
+    }
+
+    func testCrossfadePreviewUpgradeKeepsActualPixelsVisible() throws {
+        try assertRenderedCrossfade(startCrossfade(["--canvas-ui-crossfade-preview"]))
+    }
+
+    func testCrossfadeDelayedMissingAndSupersededMediaPreserveRenderedBackForwardRoute() throws {
+        let app = startCrossfade(["--canvas-ui-crossfade-manual"])
+        let state = app.staticTexts["fixture-player-state"]
+        func asset() -> String { state.label.split(separator: ";").first(where: { $0.hasPrefix("asset=") }).map { String($0.dropFirst(6)) } ?? "none" }
+        func wait(_ condition: @escaping () -> Bool, timeout: Double = 8) {
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)], timeout: timeout), .completed)
+        }
+        let window = app.windows.firstMatch
+        let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        func forward() { right.press(forDuration: 0.05, thenDragTo: left) }
+        func back() { left.press(forDuration: 0.05, thenDragTo: right) }
+        func marker() throws -> [Double] { try renderedPixel(XCUIScreen.main.screenshot(), y: 0.3) }
+        func assertVisible(_ expected: String, _ color: [Double], seconds: Double = 2) throws {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                let shot = XCUIScreen.main.screenshot()
+                XCTAssertGreaterThan(try renderedPixel(shot, y: 0.5).min() ?? 0, 0.94)
+                let shown = try renderedPixel(shot, y: 0.3)
+                for i in 0..<3 { XCTAssertEqual(shown[i], color[i], accuracy: 0.04, "The actual visible photo must match its route identity") }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            XCTAssertEqual(asset(), expected)
+            XCTAssertTrue(state.label.contains("warning=0"))
+        }
+        let first = asset(), firstColor = try marker()
+        forward(); wait { asset() != first && asset() != "none" }
+        let second = asset(), secondColor = try marker()
+        XCTAssertNotEqual(firstColor, secondColor)
+        back(); wait { asset() == first }
+        app.buttons["Delay media"].tap()
+        forward(); wait { app.staticTexts["fixture-load-state"].label.hasPrefix("delayed=") }
+        try assertVisible(first, firstColor)
+        back() // Cancel the still-unpublished destination, retaining A.
+        app.buttons["Release media"].tap() // Late preview AND final image for B.
+        try assertVisible(first, firstColor)
+        forward(); wait { asset() == second }
+        try assertVisible(second, secondColor)
+        for _ in 0..<2 {
+            back(); wait { asset() == first }
+            forward(); wait { asset() == second }
+        }
+        app.buttons["Fail media"].tap()
+        back(); wait { app.staticTexts["fixture-load-state"].label.hasPrefix("missing=") }
+        try assertVisible(second, secondColor)
+        app.buttons["Release media"].tap()
+        wait({ asset() == first }, timeout: 35) // Production retry interval; no reconnect or navigation.
+        // Recovery publishes the destination before its crossfade finishes.
+        // Sample that animation too, allowing mixed marker colors but never a
+        // dark canvas, then require the exact historical image at completion.
+        let settled = Date().addingTimeInterval(1.2)
+        while Date() < settled {
+            XCTAssertGreaterThan(try renderedPixel(XCUIScreen.main.screenshot(), y: 0.5).min() ?? 0, 0.94)
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        try assertVisible(first, firstColor)
+        forward(); wait { asset() == second }
+        XCUIDevice.shared.press(.home); app.activate(); wait { asset() == second }
+        try assertVisible(second, secondColor)
+        let proof = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        proof.name = "Same rendered second photo after load faults and foreground"; proof.lifetime = .keepAlways; add(proof)
+    }
+
     private func assertHomeReady(_ app: XCUIApplication) {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: app.buttons["settings"])
         let result = XCTWaiter.wait(for: [ready], timeout: 5)

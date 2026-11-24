@@ -135,6 +135,14 @@ final class PlaybackViewModel: ObservableObject {
             await loader.image(for: item, service: library, size: size, onPreview: onPreview)
         }
 #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
+            previewImageLoader = { item, _, onPreview in
+                await SimulatorCrossfadeMedia.shared.image(for: item.id, preview: onPreview)
+            }
+            imageLoader = { item, _ in
+                await SimulatorCrossfadeMedia.shared.image(for: item.id, preview: { _ in })
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("--canvas-simulator-portrait-pairing"),
            let realItems = mediaItems {
             mediaItems = { realItems($0).map(SimulatorAlbumScenario.missingDimensions) }

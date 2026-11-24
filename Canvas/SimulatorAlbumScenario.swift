@@ -204,4 +204,68 @@ struct SimulatorAlbumScenario: View {
         } catch { status = "Cleanup failed: \(error.localizedDescription)" }
     }
 }
+/// Decoder-boundary faults for the real Home → Start Slideshow UI tests.
+/// Uses included album identities; never reads or changes the user's Photos.
+@MainActor
+final class SimulatorCrossfadeMedia: ObservableObject {
+    static let shared = SimulatorCrossfadeMedia()
+    enum Mode { case ready, delayed, missing, preview }
+    @Published private(set) var status = "ready"
+    private var mode: Mode = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-preview") ? .preview : .ready
+    private var excludedID: String?
+    private var colors: [String: UIColor] = [:]
+    private var pending: [(UIImage, (UIImage) -> Void, CheckedContinuation<UIImage?, Never>)] = []
+
+    func arm(_ mode: Mode, keeping id: String?) {
+        self.mode = mode; excludedID = id; status = "armed"
+    }
+
+    func release() {
+        mode = .ready; status = "ready"
+        let callbacks = pending; pending = []
+        // Deliberately deliver even canceled callbacks. Production generation
+        // checks must reject both this late preview and its final decoded image.
+        for (image, preview, continuation) in callbacks {
+            preview(image); continuation.resume(returning: image)
+        }
+    }
+
+    func image(for id: String, preview: @escaping (UIImage) -> Void) async -> UIImage? {
+        if colors[id] == nil { colors[id] = colors.count.isMultiple(of: 2) ? .cyan : .magenta }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 320)).image { context in
+            UIColor.white.setFill(); context.fill(CGRect(x: 0, y: 0, width: 320, height: 320))
+            colors[id]!.setFill(); context.fill(CGRect(x: 0, y: 80, width: 320, height: 40))
+        }
+        guard id != excludedID else { return image }
+        switch mode {
+        case .ready: return image
+        case .delayed:
+            status = "delayed=\(id)"
+            return await withCheckedContinuation { pending.append((image, preview, $0)) }
+        case .missing:
+            status = "missing=\(id)"
+            return nil
+        case .preview:
+            preview(image)
+            try? await Task.sleep(for: .milliseconds(600))
+            return image
+        }
+    }
+}
+
+struct SimulatorCrossfadeControls: View {
+    let currentID: String?
+    @ObservedObject private var media = SimulatorCrossfadeMedia.shared
+    var body: some View {
+        VStack {
+            Text(media.status).accessibilityIdentifier("fixture-load-state")
+            HStack {
+                Button("Delay media") { media.arm(.delayed, keeping: currentID) }
+                Button("Fail media") { media.arm(.missing, keeping: currentID) }
+                Button("Release media") { media.release() }
+            }
+        }
+        .font(.caption).padding().background(.white).foregroundStyle(.black)
+    }
+}
 #endif

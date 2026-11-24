@@ -178,6 +178,20 @@ final class AppStore: ObservableObject {
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-home") {
             settingsStore.settings.hasCompletedOnboarding = true
         }
+#if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
+            settingsStore.update {
+                $0.photoDuration = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-manual") ? 600 : 1.4
+                $0.transitionDuration = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-overlap") ? 2.5 : 1
+                $0.automaticNightDimmingEnabled = false
+                $0.controlAutoHide = 0.05; $0.overlays.alwaysVisible = false
+                $0.transition = .crossfade; $0.randomTransitions = false
+                $0.queueMode = .albumOrder; $0.layout = .single
+                $0.framingMode = .fillZoom; $0.blurBackground = false
+                $0.schedules = []; $0.lockControls = false
+            }
+        }
+#endif
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation") {
             settingsStore.settings.photoDuration = 600
         }
