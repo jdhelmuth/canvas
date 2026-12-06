@@ -148,12 +148,11 @@ struct SettingsView: View {
                 Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             }
             Button { showAlbumPicker = true } label: { Label("Selected albums", systemImage: "rectangle.stack") ; Spacer(); Text("\(store.settings.selectedAlbums.count)").foregroundStyle(.secondary) }
-            Toggle("Include still photos", isOn: filterBinding(\.includePhotos))
+            Toggle("Include photos", isOn: filterBinding(\.includePhotos))
             Toggle("Favorites only", isOn: binding(\.filters.favoritesOnly))
             Toggle("Include videos", isOn: binding(\.filters.includeVideos))
             Text("New setups leave screenshots and videos off so Recents does not surprise a first frame. Existing saved choices are kept.")
                 .font(.footnote).foregroundStyle(.secondary)
-            Toggle("Include Live Photos", isOn: binding(\.filters.includeLivePhotos))
             Toggle("Include hidden items", isOn: binding(\.filters.includeHidden))
             Toggle("Include screenshots", isOn: filterBinding(\.includeScreenshots))
             Toggle("Include burst sequences", isOn: filterBinding(\.includeBursts))
@@ -174,6 +173,10 @@ struct SettingsView: View {
     private var playbackSection: some View {
         Section("Playback") {
             Picker("Queue", selection: binding(\.queueMode)) { ForEach(QueueMode.allCases) { Text($0.title).tag($0) } }
+            Toggle("Animate Live Photos", isOn: binding(\.filters.animateLivePhotos))
+                .accessibilityIdentifier("animate-live-photos")
+            Text("When off, Live Photos stay in the slideshow as still images.")
+                .font(.footnote).foregroundStyle(.secondary)
             Toggle("Repeat", isOn: binding(\.repeatEnabled))
             Toggle("Reshuffle each loop", isOn: binding(\.shuffleEachLoop))
             Text("Canvas shows every selected item once before repeating. Reshuffling changes the order only after the full set has been shown.")

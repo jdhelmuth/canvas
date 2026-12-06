@@ -392,7 +392,7 @@ final class AlbumRecoveryTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = SettingsStore(defaults: defaults)
-        store.update { $0.selectedAlbums = [album("a")]; $0.photoDuration = 60; $0.filters.includeLivePhotos = false }
+        store.update { $0.selectedAlbums = [album("a")]; $0.photoDuration = 60; $0.filters.animateLivePhotos = false }
         let original = store.settings
         var updated = original
         updated.selectedAlbums = [album("b", cloud: "cloud", previous: ["a"])]
@@ -403,7 +403,7 @@ final class AlbumRecoveryTests: XCTestCase {
         let restarted = SettingsStore(defaults: defaults)
         XCTAssertEqual(restarted.settings, updated)
         XCTAssertEqual(restarted.settings.photoDuration, 60)
-        XCTAssertFalse(restarted.settings.filters.includeLivePhotos)
+        XCTAssertFalse(restarted.settings.filters.animateLivePhotos)
     }
 
     func testWarningsDistinguishCheckingLimitedAndDeniedWithoutClaimingDeletion() {

@@ -920,6 +920,48 @@ final class FullShuffleTests: XCTestCase {
         XCTAssertNotEqual(model.currentAsset?.id, last)
     }
 
+    func testChangingLivePhotoMotionKeepsQueueOrderAndShuffleProgress() async throws {
+        let suite = "canvas-live-photo-shuffle-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cycleStore = ShuffleCycleStore(defaults: defaults)
+        let live = CanvasMediaItem(id: "apple:live", source: .applePhotos, kind: .livePhoto, creationDate: nil,
+            filename: "live", isFavorite: false, pixelWidth: 100, pixelHeight: 100, albumTitle: "Test",
+            appleAsset: nil, localURL: nil, contentHash: nil)
+        let pool = items(7) + [live]
+        var value = settings
+        value.filters.animateLivePhotos = false
+        var reads = 0
+        let model = PlaybackViewModel(settings: value, mediaItems: { config in
+            reads += 1
+            return pool.filter { config.filters.accepts($0.descriptor) }
+        }, imageLoader: { _, _ in UIImage() }, cycleStore: cycleStore)
+        defer { model.stop() }
+        await model.reload()
+        XCTAssertEqual(model.queueCount, 8)
+        let frame = try XCTUnwrap(model.displayedFrame?.id)
+        let before = try XCTUnwrap(cycleStore.load())
+        let beforeReads = reads
+        for motion in [true, false] {
+            value.filters.animateLivePhotos = motion
+            await model.updateSettings(value)
+            XCTAssertEqual(model.displayedFrame?.id, frame)
+            XCTAssertEqual(model.queueCount, 8)
+        }
+        XCTAssertEqual(reads, beforeReads, "Changing motion must not rebuild the queue")
+        XCTAssertEqual(cycleStore.load()?.orderedIDs, before.orderedIDs)
+        XCTAssertEqual(cycleStore.load()?.displayedIDs, before.displayedIDs)
+        var seen = model.layoutAssets.map(\.id)
+        while seen.count < pool.count {
+            let previous = model.displayedFrame?.id
+            guard model.next() else { XCTFail("Ended before every photo was shown"); return }
+            await settle(model, after: previous)
+            seen += model.layoutAssets.map(\.id)
+        }
+        XCTAssertEqual(seen, before.orderedIDs)
+        XCTAssertTrue(seen.contains(live.id))
+    }
+
     func testPhotoAddDuringPlaybackKeepsShuffleProgressAndIngestsNewItems() async throws {
         let suite = "canvas-membership-shuffle-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

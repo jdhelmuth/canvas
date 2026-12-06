@@ -683,7 +683,6 @@ struct LibraryHomeView: View {
         let filters = store.settings.filters
         let filterKey = [
             filters.includePhotos,
-            filters.includeLivePhotos,
             filters.includeVideos,
             filters.includeHidden,
             filters.includeScreenshots,

@@ -488,7 +488,7 @@ final class PlaybackViewModel: ObservableObject {
                 old.source == new.source && (old.id == new.id || new.previousLocalIdentifiers.contains(old.id))
             }
         let requiresReload = !sameSelection
-            || settings.filters != updatedSettings.filters
+            || !settings.filters.hasSameMembershipFilters(as: updatedSettings.filters)
             || settings.queueMode != updatedSettings.queueMode
             || settings.recentAvoidance != updatedSettings.recentAvoidance
             || settings.layout != updatedSettings.layout

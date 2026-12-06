@@ -715,7 +715,9 @@ struct MediaDescriptor: Hashable, Identifiable {
 
 struct CanvasFilters: Codable, Equatable {
     var includePhotos = true
-    var includeLivePhotos = true
+    // Keep the original disk key so a device or preset with motion disabled
+    // continues to show these assets without motion after the update.
+    var animateLivePhotos = true
     var includeVideos = FirstRunMediaFilterPolicy.includeVideosByDefault
     var includeHidden = false
     var includeScreenshots = FirstRunMediaFilterPolicy.includeScreenshotsByDefault
@@ -726,11 +728,23 @@ struct CanvasFilters: Codable, Equatable {
     var endDate: Date?
     var excludedAssetIDs: Set<String> = []
 
+    private enum CodingKeys: String, CodingKey {
+        case includePhotos, includeVideos, includeHidden, includeScreenshots, includeBursts
+        case locationTaggedOnly, favoritesOnly, startDate, endDate, excludedAssetIDs
+        case animateLivePhotos = "includeLivePhotos"
+    }
+
+    func hasSameMembershipFilters(as other: Self) -> Bool {
+        var membership = self
+        membership.animateLivePhotos = other.animateLivePhotos
+        return membership == other
+    }
+
     func accepts(_ asset: MediaDescriptor, calendar: Calendar = .current) -> Bool {
         let legacyID = asset.id.hasPrefix("apple:") ? String(asset.id.dropFirst("apple:".count)) : asset.id
         guard !excludedAssetIDs.contains(asset.id), !excludedAssetIDs.contains(legacyID) else { return false }
         switch asset.kind {
-        case .photo where !includePhotos, .livePhoto where !includeLivePhotos, .video where !includeVideos: return false
+        case .photo where !includePhotos, .livePhoto where !includePhotos, .video where !includeVideos: return false
         default: break
         }
         if !includeScreenshots && asset.isScreenshot { return false }

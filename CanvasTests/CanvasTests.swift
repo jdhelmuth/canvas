@@ -244,6 +244,25 @@ final class CanvasTests: XCTestCase {
         XCTAssertFalse(filters.accepts(asset))
     }
 
+    func testLegacyLivePhotosOffMeansKeepThePhotoWithoutAnimation() throws {
+        let saved = try JSONEncoder().encode(CanvasFilters())
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        XCTAssertEqual(legacy["includeLivePhotos"] as? Bool, true)
+        legacy["includeLivePhotos"] = false
+        var filters = try JSONDecoder().decode(CanvasFilters.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertFalse(filters.animateLivePhotos)
+        let item = MediaDescriptor(id: "live", kind: .livePhoto, creationDate: nil, modificationDate: nil, filename: "live",
+            isFavorite: false, pixelWidth: 100, pixelHeight: 100, albumTitles: [])
+        XCTAssertTrue(filters.accepts(item))
+        XCTAssertTrue(filters.hasSameMembershipFilters(as: CanvasFilters()))
+        filters.excludedAssetIDs.insert(item.id)
+        XCTAssertFalse(filters.accepts(item), "Explicit exclusion still applies")
+        XCTAssertFalse(filters.hasSameMembershipFilters(as: CanvasFilters()))
+        filters.excludedAssetIDs.removeAll()
+        filters.includePhotos = false
+        XCTAssertFalse(filters.accepts(item), "The photo filter applies to both kinds of photo")
+    }
+
     func testFilterScreenshotsBurstsAndLocation() {
         var filters = CanvasFilters(); filters.includeScreenshots = false; filters.includeBursts = false; filters.locationTaggedOnly = true
         let asset = MediaDescriptor(id: "photo", kind: .photo, creationDate: Date(), modificationDate: nil, filename: "photo", isFavorite: false, pixelWidth: 100, pixelHeight: 100, albumTitles: [], isScreenshot: true, isBurst: true, hasLocation: false)

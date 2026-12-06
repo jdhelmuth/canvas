@@ -499,6 +499,36 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Albums & Filters"].exists)
     }
 
+    func testLivePhotoMotionIsInPlaybackAndStaysOffAfterRelaunch() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-home"]
+        app.launch()
+        let settings = app.buttons["settings"]
+        func openPlayback() {
+            XCTAssertTrue(settings.waitForExistence(timeout: 5))
+            settings.tap()
+            let playback = app.staticTexts["Playback & Timing"]
+            XCTAssertTrue(playback.waitForExistence(timeout: 5))
+            playback.tap()
+        }
+        openPlayback()
+        let motion = app.switches["animate-live-photos"]
+        XCTAssertTrue(motion.waitForExistence(timeout: 5))
+        XCTAssertEqual(motion.value as? String, "1")
+        motion.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        XCTAssertEqual(motion.value as? String, "0")
+        app.navigationBars["Playback & Timing"].buttons["Canvas settings"].tap()
+        app.navigationBars["Canvas settings"].buttons["Done"].tap()
+        app.terminate()
+        app.launchArguments = ["--canvas-ui-home"]
+        app.launch()
+        openPlayback()
+        XCTAssertTrue(motion.waitForExistence(timeout: 5))
+        XCTAssertEqual(motion.value as? String, "0")
+    }
+
     func testAutomaticNightDimmingControlsSurface() {
         let app = XCUIApplication(); app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-home"]; app.launch()
         XCTAssertTrue(app.buttons["settings"].waitForExistence(timeout: 5))

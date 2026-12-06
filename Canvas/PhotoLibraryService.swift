@@ -1174,8 +1174,7 @@ final class PhotoLibraryService: NSObject, ObservableObject, PHPhotoLibraryChang
                 let reason: String
                 if asset.isHidden && !settings.filters.includeHidden { reason = "hidden" }
                 else if kind == .video && !settings.filters.includeVideos { reason = "video" }
-                else if kind == .livePhoto && !settings.filters.includeLivePhotos { reason = "livePhoto" }
-                else if kind == .photo && !settings.filters.includePhotos { reason = "photo" }
+                else if kind != .video && !settings.filters.includePhotos { reason = "photo" }
                 else if descriptor.isScreenshot && !settings.filters.includeScreenshots { reason = "screenshot" }
                 else if descriptor.isBurst && !settings.filters.includeBursts { reason = "burst" }
                 else if !settings.filters.accepts(descriptor) { reason = "otherFilter" }

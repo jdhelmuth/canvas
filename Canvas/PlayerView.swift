@@ -493,7 +493,7 @@ struct PlayerView: View {
                 )
                 singleSurfaceCaptureDate(for: frame, in: size)
             }
-        } else if item.kind == .livePhoto, let asset = item.appleAsset {
+        } else if item.kind == .livePhoto, store.settings.filters.animateLivePhotos, let asset = item.appleAsset {
             ZStack {
                 playbackBackdrop(for: frame)
                 LivePhotoAssetView(
@@ -508,10 +508,13 @@ struct PlayerView: View {
                 singleSurfaceCaptureDate(for: frame, in: size)
             }
         } else {
+            // Live Photos keep their solo frame and queue position when
+            // motion is off, even in a multi-photo layout.
+            let stillLayout: LayoutStyle = item.kind == .livePhoto ? .single : fullscreenLayout
             ZStack(alignment: .topLeading) {
                 LayoutCanvas(
                     images: frame.layoutImages,
-                    style: fullscreenLayout,
+                    style: stillLayout,
                     fit: frame.preservesIncompletePair || store.settings.effectiveFramingMode.preservesEntireImage,
                     background: MediaBackdropView.neutralFallback,
                     blurredBackground: store.settings.blurBackground,
@@ -531,7 +534,7 @@ struct PlayerView: View {
                     CaptureDateOverlayLayer(
                         imageSizes: frame.layoutImages.map(\.canvasDisplaySize),
                         captureDates: frame.layoutAssets.map(\.creationDate),
-                        style: fullscreenLayout,
+                        style: stillLayout,
                         canvasSize: size,
                         spacing: CGFloat(store.settings.spacing),
                         badgeStyle: store.settings.overlays.captureDateStyle ?? .darkBadgeLightText,
