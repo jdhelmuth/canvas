@@ -90,7 +90,8 @@ final class CanvasUITests: XCTestCase {
         let toggle = app.switches["record-playback-log"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         XCTAssertEqual(toggle.value as? String, "0")
-        toggle.tap()
+        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        XCTAssertEqual(toggle.value as? String, "1", "Recording must actually turn on")
         app.navigationBars["Playback log"].buttons["Done"].tap()
         let fixture = app.staticTexts["fixture-player-state"]
         func media() -> String { String(fixture.label.split(separator: ";").first ?? "") }
@@ -112,7 +113,7 @@ final class CanvasUITests: XCTestCase {
         move(from: left, to: right)
         openLog()
         let history = app.staticTexts["History replay"]
-        if !history.exists { app.swipeUp() }
+        for _ in 0..<3 where !history.exists { app.swipeUp() }
         XCTAssertTrue(history.waitForExistence(timeout: 5))
     }
 
