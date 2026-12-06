@@ -1115,6 +1115,55 @@ final class FullShuffleTests: XCTestCase {
         XCTAssertEqual(seen.intersection(Set(all.map(\.id))).count, all.count)
     }
 
+    func testAuditInventorySeparatesReadableMediaFromFilteredQueue() async throws {
+        let all = items(2_000)
+        var value = settings
+        value.filters.favoritesOnly = true
+        value.selectedAlbums = [AlbumReference(id: "fixture-album", title: "Fixture album", subtype: 0,
+            estimatedCount: all.count, isSmart: false, isShared: false)]
+        let model = PlaybackViewModel(settings: value, mediaItems: { settings in
+            settings.filters.favoritesOnly ? Array(all.prefix(627)) : all
+        }, imageLoader: { _, _ in UIImage() })
+        defer { model.stop() }
+        await model.reload()
+        let report = try XCTUnwrap(model.auditInventory(photosAccess: .limited))
+        XCTAssertEqual(report.readableBeforeFilters, 2_000)
+        XCTAssertEqual(report.eligibleBySource[PhotoSource.applePhotos.rawValue], 627)
+        XCTAssertEqual(report.photosAccess, "Limited")
+        XCTAssertEqual(report.albums.first?.readable, 2_000)
+        XCTAssertEqual(report.albums.first?.eligible, 627)
+        XCTAssertEqual(model.queueCount, 627, "An inventory check must not change the slideshow")
+    }
+
+    func testTwoThousandEligiblePhotosSettleWithoutRepeatsInOneCycle() async throws {
+        var value = settings
+        value.layout = .gridFour
+        let all = items(2_000)
+        let image = UIImage()
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in all }, imageLoader: { _, _ in image })
+        model.recordsPlaybackAudit = true
+        defer { model.stop() }
+        await model.reload()
+        var audit = PlaybackAuditTrail()
+        let cycleID = try XCTUnwrap(model.displayedFrame?.audit?.cycleID)
+        for _ in 0..<all.count {
+            let frame = try XCTUnwrap(model.displayedFrame)
+            let context = try XCTUnwrap(frame.audit)
+            XCTAssertEqual(context.cycleID, cycleID, "Do not start a new cycle before showing every eligible photo")
+            XCTAssertEqual(context.eligible, 2_000)
+            audit.record(tokens: frame.layoutAssets.map(\.id), context: context)
+            if audit.latestCoverage?.observedUnique == all.count { break }
+            XCTAssertTrue(model.next())
+            await settle(model, after: frame.id)
+        }
+        XCTAssertEqual(audit.latestCoverage?.observedUnique, all.count)
+        XCTAssertEqual(audit.latestCycleRepeats, 0)
+        let last = try XCTUnwrap(model.displayedFrame)
+        XCTAssertTrue(model.next())
+        await settle(model, after: last.id)
+        XCTAssertNotEqual(model.displayedFrame?.audit?.cycleID, cycleID)
+    }
+
     func testFullGroupedCycleAndBoundaryAvoidOutgoingTiles() async throws {
         var value = settings
         value.layout = .gridFour
@@ -1890,4 +1939,72 @@ final class StableNavigationTests: XCTestCase {
         XCTAssertEqual(store.load()?.displayedIDs, Set(initialOrder))
     }
 
+}
+
+@MainActor
+final class PlaybackAuditTests: XCTestCase {
+    private func context(_ cycle: UUID?, _ kind: PlaybackAuditContext.Kind = .forward) -> PlaybackAuditContext {
+        PlaybackAuditContext(cycleID: cycle, kind: kind, eligible: 3, pendingBeforeFrame: 2,
+            previouslyCountedIDs: [], failedLoadsSinceLastFrame: 0, sourcesResolved: true)
+    }
+
+    func testPairsRefreshHistoryAndForwardRepeatAreDistinct() {
+        var trail = PlaybackAuditTrail()
+        let cycle = UUID()
+        trail.record(tokens: ["a", "b"], context: context(cycle))
+        trail.record(tokens: ["a", "b"], context: context(cycle, .refresh))
+        XCTAssertEqual(trail.entries.count, 1, "The same pixels upgrading in place aren't a new frame")
+        trail.record(tokens: ["a", "c"], context: context(cycle, .refresh))
+        XCTAssertEqual(trail.entries.last?.media, ["c"])
+        XCTAssertEqual(trail.latestCoverage?.observedUnique, 3)
+        trail.record(tokens: ["a", "b"], context: context(cycle, .history))
+        XCTAssertEqual(trail.entries.last?.kind, .history)
+        XCTAssertEqual(trail.latestCycleRepeats, 0)
+        trail.record(tokens: ["b"], context: context(cycle))
+        XCTAssertEqual(trail.latestCycleRepeats, 1)
+        trail.record(tokens: ["b"], context: context(UUID()))
+        XCTAssertEqual(trail.latestCycleRepeats, 0, "The same photo in a new cycle isn't an early repeat")
+    }
+
+    func testLegacyCheckpointDecodesWithoutResettingProgress() throws {
+        let legacy = Data(#"{"orderedIDs":["a","b"],"displayedIDs":["a"],"lastGroupIDs":["a"]}"#.utf8)
+        let cycle = try JSONDecoder().decode(ShuffleCycle.self, from: legacy)
+        XCTAssertNil(cycle.playbackAuditID)
+        XCTAssertEqual(cycle.pendingIDs(), ["b"])
+    }
+
+    func testOptInLocalPersistenceExportAndClear() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let file = folder.appending(path: "playback.json")
+        let suiteName = "canvas.audit.test.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = PlaybackAuditStore(defaults: defaults, file: file)
+        let key = "apple:private-device-id"
+        let frame = UUID()
+        let cycle = UUID()
+        store.record(frameID: frame, mediaIDs: [key], context: context(cycle))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        store.setEnabled(true)
+        store.record(frameID: frame, mediaIDs: [key], context: context(cycle))
+        store.record(frameID: frame, mediaIDs: [key], context: context(cycle))
+        store.flush()
+        XCTAssertFalse(store.storageError)
+        XCTAssertEqual(store.trail.entries.count, 1, "The same SwiftUI frame can only be logged once")
+        let oldToken = store.mediaToken(key)
+        let restored = PlaybackAuditStore(defaults: defaults, file: file)
+        XCTAssertEqual(restored.trail.entries.first?.media, [oldToken])
+        XCTAssertEqual(restored.mediaToken(key), oldToken)
+        let report = String(decoding: try restored.makeExport().data(), as: UTF8.self)
+        XCTAssertTrue(report.contains(oldToken))
+        XCTAssertFalse(report.contains(key))
+        XCTAssertFalse(report.contains("salt"))
+        restored.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(restored.trail.entries.isEmpty)
+        XCTAssertNotEqual(restored.mediaToken(key), oldToken)
+    }
 }

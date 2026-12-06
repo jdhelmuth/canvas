@@ -9,6 +9,7 @@ struct PlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = PlaybackViewModel()
+    @StateObject private var playbackAudit = PlaybackAuditStore()
     @StateObject private var scheduleMonitor = ScheduleMonitor()
     @StateObject private var nightDimmingMonitor = NightDimmingMonitor()
     @State private var controlsVisible = true
@@ -16,6 +17,8 @@ struct PlayerView: View {
     @State private var hideTask: Task<Void, Never>?
     @State private var isLocked = false
     @State private var showDetails = false
+    @State private var confirmClearPlaybackLog = false
+    @State private var playbackInventory: PlaybackAuditInventory?
     @State private var lastSwipeTime = Date.distantPast
     @State private var presentedFrame: PlaybackViewModel.DisplayedFrame?
     @State private var outgoingFrame: PlaybackViewModel.DisplayedFrame?
@@ -70,6 +73,12 @@ struct PlayerView: View {
 #endif
     }
 
+    private var settledAuditFrameID: UUID? {
+        guard playbackAudit.enabled, outgoingFrame == nil, playbackGateAllows,
+              !showDetails, !isWeatherFramePreview else { return nil }
+        return presentedFrame?.id
+    }
+
     private var playerChrome: some View {
         playerSurface
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -94,6 +103,10 @@ struct PlayerView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in store.power.refresh(); updatePowerState() }
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in scheduleHide() }
             .onChange(of: store.library.libraryRevision) { _, _ in Task { await model.refreshLibrary() } }
+            .onChange(of: settledAuditFrameID, initial: true) { _, frameID in
+                guard let frameID, let frame = presentedFrame, let context = frame.audit else { return }
+                playbackAudit.record(frameID: frameID, mediaIDs: frame.layoutAssets.map(\.id), context: context)
+            }
             .onChange(of: model.currentAsset?.id) { _, _ in scheduleHide() }
             .onChange(of: model.isPlaying) { _, playing in
                 store.audio.setPlaybackAllowed(playbackGateAllows && playing)
@@ -140,6 +153,7 @@ struct PlayerView: View {
                     updateNightDimmingSchedule()
                 } else {
                     finishFrameTransition()
+                    playbackAudit.flush()
                 }
             }
     }
@@ -162,6 +176,7 @@ struct PlayerView: View {
                 isLocked = store.settings.lockControls
                 scheduleMonitor.start(rules: store.settings.schedules)
                 updateNightDimmingSchedule()
+                model.recordsPlaybackAudit = playbackAudit.enabled
                 model.configure(library: store.library, googlePhotos: store.googlePhotos, loader: store.loader, settings: store.settings)
                 model.setPlaybackAllowed(playbackGateAllows)
                 store.audio.configure(store.settings)
@@ -171,6 +186,7 @@ struct PlayerView: View {
                 scheduleHide()
             }
             .onDisappear {
+                playbackAudit.flush()
                 model.stop()
                 scheduleMonitor.stop()
                 store.audio.setPlaybackAllowed(false)
@@ -648,6 +664,11 @@ struct PlayerView: View {
                     .background(.ultraThinMaterial, in: Capsule())
                 }.accessibilityIdentifier("edit-overlay-layout")
                 Spacer(minLength: 8)
+                Button { showDetails = true } label: {
+                    Image(systemName: "info.circle").font(.headline).frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain).background(.ultraThinMaterial, in: Circle())
+                .accessibilityLabel("Photo details and playback log")
                 Button { isLocked = true } label: { Image(systemName: "lock.open").font(.headline).frame(width: 44, height: 44) }.buttonStyle(.plain).background(.ultraThinMaterial, in: Circle())
             }
             .padding(.horizontal, 16).padding(.top, 8)
@@ -1056,8 +1077,17 @@ struct PlayerView: View {
     private var detailsSheet: some View {
         NavigationStack {
             List {
+                NavigationLink {
+                    playbackLogView
+                } label: {
+                    Label("Playback log", systemImage: "list.bullet.rectangle")
+                }
+                .accessibilityIdentifier("open-playback-log")
                 if let item = model.currentAsset {
                     LabeledContent("Source", value: item.source.title)
+                    if playbackAudit.enabled {
+                        LabeledContent("Playback log label", value: String(playbackAudit.mediaToken(item.id).prefix(8)))
+                    }
                     LabeledContent("Media", value: item.kind == .video ? "Video" : (item.kind == .livePhoto ? "Live Photo" : "Photo"))
                     if let date = item.creationDate { LabeledContent("Captured", value: date.formatted(date: .long, time: .shortened)) }
                     LabeledContent("Dimensions", value: "\(item.pixelWidth) × \(item.pixelHeight)")
@@ -1073,7 +1103,99 @@ struct PlayerView: View {
                     if let url = item.localURL { ShareLink(item: url) { Label("Share item", systemImage: "square.and.arrow.up") } }
                 }
             }.navigationTitle("Photo details").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showDetails = false } } }
         }.presentationDetents([.medium, .large])
+    }
+
+    private var playbackLogView: some View {
+        List {
+            Section {
+                Toggle("Record playback", isOn: Binding(
+                    get: { playbackAudit.enabled },
+                    set: { enabled in
+                        model.recordsPlaybackAudit = enabled
+                        playbackAudit.setEnabled(enabled)
+                    }
+                ))
+                .accessibilityIdentifier("record-playback-log")
+                if playbackAudit.storageError {
+                    Label("The saved log could not be updated.", systemImage: "exclamationmark.triangle")
+                }
+            } footer: {
+                Text("Counts photos that settle on screen, including both tiles of a pair. Close this panel and let the slideshow run. The log stays on this device unless you share it. It contains anonymous labels, not photos, names or locations.")
+            }
+            Section("Current selection") {
+                let eligible = model.auditEligibleBySource
+                if let playbackInventory {
+                    LabeledContent("Readable before filters", value: playbackInventory.readableBeforeFilters.formatted())
+                    ForEach(playbackInventory.albums) { count in
+                        LabeledContent("Album \(count.number)", value: "\(count.eligible.formatted()) of \(count.readable.formatted()) readable")
+                    }
+                    if playbackInventory.selectedSources.contains(PhotoSource.applePhotos.rawValue) {
+                        LabeledContent("Apple Photos access", value: playbackInventory.photosAccess)
+                    }
+                }
+                LabeledContent("Eligible media", value: eligible.values.reduce(0, +).formatted())
+                ForEach(PhotoSource.allCases) { source in
+                    if let count = eligible[source] {
+                        LabeledContent(source.title, value: count.formatted())
+                    }
+                }
+                if !model.auditSourcesResolved {
+                    Label("Some albums are still resolving", systemImage: "exclamationmark.circle")
+                }
+                Text("Albums are listed in selection order. The overall count removes duplicates across albums. A Google import counts local copies, not the whole Google album.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
+                if let coverage = playbackAudit.trail.latestCoverage {
+                    LabeledContent("Unique media logged", value: (coverage.observedUnique ?? 0).formatted())
+                    LabeledContent("Forward repeats logged", value: playbackAudit.trail.latestCycleRepeats.formatted())
+                    if let pending = coverage.pendingBeforeFrame {
+                        LabeledContent("Engine pending before last frame", value: pending.formatted())
+                    }
+                } else {
+                    Text("No shuffled playback recorded yet.").foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Latest shuffle cycle")
+            } footer: {
+                Text("Back and forward through history are intentional replays. A log started mid-cycle only measures the part recorded. A cycle can change as photos arrive or are removed.")
+            }
+            Section("Recent frames") {
+                if playbackAudit.trail.entries.isEmpty {
+                    Text("No frames logged yet.").foregroundStyle(.secondary)
+                }
+                ForEach(Array(playbackAudit.trail.entries.suffix(30).reversed())) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.media.map { String($0.prefix(8)) }.joined(separator: " · ")).font(.body.monospaced())
+                        HStack {
+                            Text(entry.date, format: .dateTime.month().day().hour().minute().second())
+                            Spacer()
+                            Text(entry.kind == .history ? "History replay" : (entry.kind == .refresh ? "Refresh / resume" : "Forward"))
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                        if entry.unexpectedRepeats > 0 { Text("Repeated within this shuffle cycle").font(.caption) }
+                        if entry.failedLoads > 0 { Text("Load failures before this frame: \(entry.failedLoads)").font(.caption) }
+                    }
+                }
+            }
+            if !playbackAudit.trail.entries.isEmpty {
+                Section {
+                    ShareLink(item: playbackAudit.makeExport(inventory: playbackInventory), preview: SharePreview("Canvas playback log")) { Label("Share playback log", systemImage: "square.and.arrow.up") }
+                    Button("Clear playback log", role: .destructive) { confirmClearPlaybackLog = true }
+                }
+            }
+        }
+        .task(id: model.queueCount) { playbackInventory = model.auditInventory(photosAccess: store.library.authorization) }
+        .navigationTitle("Playback log")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showDetails = false } } }
+        .confirmationDialog("Clear the saved playback log?", isPresented: $confirmClearPlaybackLog, titleVisibility: .visible) {
+            Button("Clear log", role: .destructive) { playbackAudit.clear() }
+        } message: {
+            Text("This only clears the log. Your photos and shuffle progress are unchanged.")
+        }
     }
 
     private var powerAllowsPlayback: Bool {

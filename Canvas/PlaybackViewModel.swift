@@ -27,6 +27,7 @@ final class PlaybackViewModel: ObservableObject {
         let gestureDirection: Int
         let isLayoutRefresh: Bool
         var preservesIncompletePair = false
+        var audit: PlaybackAuditContext?
     }
 
     @Published private(set) var isPlaying = true
@@ -64,6 +65,8 @@ final class PlaybackViewModel: ObservableObject {
     private var shuffleCycle = ShuffleCycle()
     private var cycleStore: ShuffleCycleStore?
     private var restoredCycle = false
+    var recordsPlaybackAudit = false
+    private var auditFailures = 0
     private var replayingHistory = false
     private var previousIDs: [String] = []
     private var navigationHistory = PlaybackNavigationHistory()
@@ -89,6 +92,45 @@ final class PlaybackViewModel: ObservableObject {
     var currentImage: UIImage? { displayedFrame?.image }
     var layoutImages: [UIImage] { displayedFrame?.layoutImages ?? [] }
     var layoutAssets: [CanvasMediaItem] { displayedFrame?.layoutAssets ?? [] }
+
+    var auditEligibleBySource: [PhotoSource: Int] {
+        availableItems.values.reduce(into: [:]) { $0[$1.source, default: 0] += 1 }
+    }
+
+    var auditSourcesResolved: Bool { libraryIsComplete?(settings) ?? true }
+
+    /// Count what the selected providers can actually enumerate, with no media
+    /// filters. This uses metadata only and does not reconfigure playback.
+    func auditInventory(photosAccess: PhotoAuthorizationState) -> PlaybackAuditInventory? {
+        guard let mediaItems else { return nil }
+        var comparison = settings
+        comparison.filters = CanvasFilters()
+        comparison.filters.includeVideos = true
+        comparison.filters.includeScreenshots = true
+        comparison.filters.includeHidden = true
+        let readable = Set(mediaItems(comparison).map(\.id)).count
+        let counts = settings.selectedAlbums.enumerated().map { index, album in
+            var raw = comparison
+            var filtered = settings
+            raw.selectedAlbums = [album]
+            filtered.selectedAlbums = [album]
+            return PlaybackAuditInventory.AlbumCount(number: index + 1, source: album.source.rawValue,
+                readable: Set(mediaItems(raw).map(\.id)).count,
+                eligible: Set(mediaItems(filtered).map(\.id)).count)
+        }
+        let access: String
+        switch photosAccess {
+        case .notDetermined: access = "Not requested"
+        case .limited: access = "Limited"
+        case .authorized: access = "Full"
+        case .denied: access = "Off"
+        case .restricted: access = "Restricted"
+        }
+        return PlaybackAuditInventory(readableBeforeFilters: readable,
+            eligibleBySource: Dictionary(uniqueKeysWithValues: auditEligibleBySource.map { ($0.key.rawValue, $0.value) }),
+            selectedSources: Set(settings.selectedAlbums.map { $0.source.rawValue }).sorted(),
+            photosAccess: access, sourcesResolved: auditSourcesResolved, albums: counts)
+    }
 
     init(
         settings: CanvasSettings = .init(),
@@ -771,6 +813,7 @@ final class PlaybackViewModel: ObservableObject {
                 return
             }
             guard sessionActive, playbackAllowed, !Task.isCancelled, loadGeneration == generation else { return }
+            if recordsPlaybackAudit { auditFailures += 1 }
             // Historical destinations are exact. A temporary download failure
             // must not silently substitute another photo and destroy the route.
             if replayingHistory { break }
@@ -948,6 +991,23 @@ final class PlaybackViewModel: ObservableObject {
         isPreview: Bool,
         preservesIncompletePair: Bool = false
     ) {
+        var audit: PlaybackAuditContext?
+        if recordsPlaybackAudit {
+            let inShuffle = settings.queueMode == .shuffle
+            if inShuffle, shuffleCycle.playbackAuditID == nil { shuffleCycle.playbackAuditID = UUID() }
+            let alreadyCounted = inShuffle ? assets.filter { shuffleCycle.displayedIDs.contains($0.id) }.map(\.id) : []
+            let eligible = inShuffle ? shuffleCycle.orderedIDs.count : availableItems.count
+            let enginePending = inShuffle ? shuffleCycle.pendingIDs().count : nil
+            audit = PlaybackAuditContext(
+                cycleID: inShuffle ? shuffleCycle.playbackAuditID : nil,
+                kind: replayingHistory || pendingNavigationDirection == -1 ? .history
+                    : (isLayoutRefresh || displayedFrame == nil ? .refresh : .forward),
+                eligible: eligible, pendingBeforeFrame: enginePending,
+                previouslyCountedIDs: alreadyCounted, failedLoadsSinceLastFrame: auditFailures,
+                sourcesResolved: auditSourcesResolved
+            )
+            auditFailures = 0
+        }
         displayedFrame = DisplayedFrame(
             asset: asset,
             image: images[0],
@@ -956,7 +1016,8 @@ final class PlaybackViewModel: ObservableObject {
             transitionSeed: transitionSeed,
             gestureDirection: gestureDirection,
             isLayoutRefresh: isLayoutRefresh,
-            preservesIncompletePair: preservesIncompletePair
+            preservesIncompletePair: preservesIncompletePair,
+            audit: audit
         )
         displayedImageIsPreview = isPreview
         if !replayingHistory {

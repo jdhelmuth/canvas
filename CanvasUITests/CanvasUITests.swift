@@ -57,6 +57,65 @@ final class CanvasUITests: XCTestCase {
         shot.name = "Same second photo after reverse and foreground"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    func testOptInPlaybackLogRecordsSettledFramesAndSwipeHistory() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-home", "--canvas-ui-navigation", "--canvas-ui-playback-audit"]
+        app.launch()
+        let choose = app.buttons["choose-albums-empty-state"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 8)); choose.tap()
+        for album in ["Landscapes", "Cityscapes"] {
+            let title = app.staticTexts[album]
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            title.tap()
+        }
+        app.buttons["Done"].tap()
+        let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Start your frame")).firstMatch
+        XCTAssertTrue(start.waitForExistence(timeout: 8)); start.tap()
+
+        let details = app.buttons["Photo details and playback log"]
+        let center = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        func showControlsIfNeeded() {
+            if !details.isHittable { center.tap() }
+        }
+        func openLog() {
+            showControlsIfNeeded()
+            XCTAssertTrue(details.waitForExistence(timeout: 5)); details.tap()
+            let open = app.buttons["open-playback-log"]
+            XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+            XCTAssertTrue(app.navigationBars["Playback log"].waitForExistence(timeout: 5))
+        }
+        openLog()
+        let toggle = app.switches["record-playback-log"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.value as? String, "0")
+        toggle.tap()
+        app.navigationBars["Playback log"].buttons["Done"].tap()
+        let fixture = app.staticTexts["fixture-player-state"]
+        func media() -> String { String(fixture.label.split(separator: ";").first ?? "") }
+        let window = app.windows.firstMatch
+        let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        func move(from: XCUICoordinate, to: XCUICoordinate) {
+            let before = media()
+            from.press(forDuration: 0.05, thenDragTo: to)
+            let changed = NSPredicate { _, _ in media() != before && media() != "asset=none" }
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: changed, object: nil)], timeout: 5), .completed)
+            // Allow the test frame to finish its configured transition.
+            let settle = expectation(description: "Frame transition settles")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { settle.fulfill() }
+            wait(for: [settle], timeout: 3)
+        }
+        move(from: right, to: left)
+        move(from: right, to: left)
+        move(from: left, to: right)
+        openLog()
+        let history = app.staticTexts["History replay"]
+        if !history.exists { app.swipeUp() }
+        XCTAssertTrue(history.waitForExistence(timeout: 5))
+    }
+
     private func startCrossfade(_ extraArguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

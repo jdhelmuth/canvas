@@ -255,6 +255,8 @@ struct ShuffleCycle: Codable {
     var orderedIDs: [String] = []
     var displayedIDs: Set<String> = []
     var lastGroupIDs: [String] = []
+    // Optional so checkpoints from older releases keep their order and progress.
+    var playbackAuditID: UUID?
 
     mutating func reconcile(_ orderedAssets: [CanvasMediaItem]) {
         let eligible = Set(orderedAssets.map(\.id))
@@ -273,6 +275,7 @@ struct ShuffleCycle: Codable {
     }
 
     mutating func beginNextCycle(_ orderedAssets: [CanvasMediaItem]) {
+        playbackAuditID = nil
         orderedIDs = []
         displayedIDs = []
         reconcile(orderedAssets)

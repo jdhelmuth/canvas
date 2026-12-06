@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+import CryptoKit
+import CoreTransferable
+import UniformTypeIdentifiers
 
 enum StoreCaptureClock {
     static var date: Date {
@@ -195,6 +198,24 @@ final class AppStore: ObservableObject {
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation") {
             settingsStore.settings.photoDuration = 600
         }
+#if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--canvas-ui-playback-audit") {
+            let audit = PlaybackAuditStore()
+            audit.setEnabled(false)
+            audit.clear()
+            UserDefaults.standard.removeObject(forKey: "canvas.shuffle-cycle.v1")
+            settingsStore.update {
+                $0.queueMode = .shuffle
+                $0.repeatEnabled = true
+                $0.shuffleEachLoop = true
+                $0.layout = .single
+                $0.transition = .crossfade
+                $0.randomTransitions = false
+                $0.transitionDuration = 0.4
+            }
+        }
+#endif
+
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-minute-duration") {
             settingsStore.settings.hasCompletedOnboarding = true
             settingsStore.settings.photoDuration = 60
@@ -406,5 +427,215 @@ final class ShuffleCycleStore {
     func save(_ cycle: ShuffleCycle) {
         guard let data = try? JSONEncoder().encode(cycle) else { return }
         defaults.set(data, forKey: key)
+    }
+}
+
+/// Captured at the engine boundary, consumed only when the player surface has
+/// settled. The engine's counted identities and the log's observed identities
+/// are intentionally kept distinct.
+struct PlaybackAuditContext {
+    enum Kind: String, Codable, Sendable { case forward, history, refresh }
+    let cycleID: UUID?
+    let kind: Kind
+    let eligible: Int
+    let pendingBeforeFrame: Int?
+    let previouslyCountedIDs: [String]
+    let failedLoadsSinceLastFrame: Int
+    let sourcesResolved: Bool
+}
+
+struct PlaybackAuditTrail: Codable {
+    struct Entry: Codable, Identifiable, Sendable {
+        var id: Int { sequence }
+        let sequence: Int
+        let date: Date
+        let cycleID: UUID?
+        let kind: PlaybackAuditContext.Kind
+        let media: [String]
+        let eligible: Int
+        let pendingBeforeFrame: Int?
+        let engineAlreadyCounted: Int
+        let failedLoads: Int
+        let sourcesResolved: Bool
+        let observedUnique: Int?
+        let unexpectedRepeats: Int
+    }
+
+    static let limit = 6_000
+    private(set) var entries: [Entry] = []
+    private(set) var sequence = 0
+    private var visibleCycle: UUID?
+    private var visibleIDs: Set<String> = []
+    private var currentCycle: UUID?
+    private var observedIDs: Set<String> = []
+    private var repeatsInCycle = 0
+
+    var latestCoverage: Entry? { entries.last { $0.cycleID != nil && $0.kind != .history } }
+    var latestCycleRepeats: Int { repeatsInCycle }
+    var omittedEntries: Int { sequence - entries.count }
+
+    mutating func record(tokens: [String], context: PlaybackAuditContext, date: Date = Date()) {
+        let all = Set(tokens)
+        guard !all.isEmpty else { return }
+        if context.kind != .history, currentCycle != context.cycleID {
+            currentCycle = context.cycleID
+            observedIDs.removeAll()
+            repeatsInCycle = 0
+        }
+        let continuous = visibleCycle == context.cycleID && context.kind == .refresh
+            ? visibleIDs : []
+        visibleCycle = context.cycleID
+        visibleIDs = all
+        let changed = all.subtracting(continuous)
+        // Adjacent preview/final decodes or rotations that keep the same tiles
+        // visible are not another playback. New tiles in a regroup still count.
+        guard !changed.isEmpty else { return }
+        var repeats = 0
+        if context.cycleID != nil, context.kind != .history {
+            if context.kind == .forward { repeats = changed.intersection(observedIDs).count }
+            observedIDs.formUnion(changed)
+            repeatsInCycle += repeats
+        }
+        sequence += 1
+        entries.append(Entry(sequence: sequence, date: date, cycleID: context.cycleID,
+            kind: context.kind, media: tokens.filter(changed.contains), eligible: context.eligible,
+            pendingBeforeFrame: context.pendingBeforeFrame,
+            engineAlreadyCounted: context.previouslyCountedIDs.count,
+            failedLoads: context.failedLoadsSinceLastFrame, sourcesResolved: context.sourcesResolved,
+            observedUnique: context.cycleID == nil || context.kind == .history ? nil : observedIDs.count,
+            unexpectedRepeats: repeats))
+        // Trim in chunks so steady playback does not repeatedly shift the full array.
+        if entries.count > Self.limit { entries.removeFirst(250) }
+    }
+
+    mutating func resetVisibleFrame() {
+        visibleCycle = nil
+        visibleIDs.removeAll()
+    }
+}
+
+@MainActor
+final class PlaybackAuditStore: ObservableObject {
+    @Published private(set) var enabled: Bool
+    @Published private(set) var trail: PlaybackAuditTrail
+    @Published private(set) var storageError = false
+    private let defaults: UserDefaults
+    private let file: URL
+    private var salt: String
+    private var pendingWrites = 0
+    private var lastFrame: UUID?
+    private static let prefix = "canvas.playback-audit.v1."
+    private static let enabledKey = prefix + "enabled"
+    private struct Checkpoint: Codable {
+        let salt: String
+        let trail: PlaybackAuditTrail
+    }
+
+    init(defaults: UserDefaults = .standard, file: URL? = nil) {
+        self.defaults = defaults
+        let destination = file ?? URL.applicationSupportDirectory
+            .appending(path: "CanvasPlaybackLog", directoryHint: .isDirectory)
+            .appending(path: "playback-v1.json")
+        self.file = destination
+        enabled = defaults.bool(forKey: Self.enabledKey)
+        let saved = (try? Data(contentsOf: destination))
+            .flatMap { try? JSONDecoder().decode(Checkpoint.self, from: $0) }
+        trail = saved?.trail ?? PlaybackAuditTrail()
+        salt = saved?.salt ?? UUID().uuidString
+        trail.resetVisibleFrame()
+    }
+
+    func setEnabled(_ value: Bool) {
+        if !value { flush() }
+        enabled = value
+        defaults.set(value, forKey: Self.enabledKey)
+    }
+
+    func clear() {
+        salt = UUID().uuidString
+        trail = PlaybackAuditTrail()
+        lastFrame = nil
+        pendingWrites = 0
+        if FileManager.default.fileExists(atPath: file.path) {
+            do { try FileManager.default.removeItem(at: file); storageError = false }
+            catch { storageError = true }
+        } else { storageError = false }
+    }
+
+    func record(frameID: UUID, mediaIDs: [String], context: PlaybackAuditContext) {
+        guard enabled, frameID != lastFrame else { return }
+        lastFrame = frameID
+        let tokens = mediaIDs.map(mediaToken)
+        trail.record(tokens: tokens, context: context)
+        pendingWrites += 1
+        if pendingWrites >= 12 || trail.sequence == 1 { flush() }
+    }
+
+    func mediaToken(_ id: String) -> String {
+        HMAC<SHA256>.authenticationCode(for: Data(id.utf8),
+            using: SymmetricKey(data: Data(salt.utf8)))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func flush() {
+        guard pendingWrites > 0 else { return }
+        do {
+            var directory = file.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var privacy = URLResourceValues()
+            privacy.isExcludedFromBackup = true
+            try directory.setResourceValues(privacy)
+            let data = try JSONEncoder().encode(Checkpoint(salt: salt, trail: trail))
+            try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            pendingWrites = 0
+            storageError = false
+        } catch { storageError = true }
+    }
+
+    func makeExport(inventory: PlaybackAuditInventory? = nil) -> PlaybackLogExport {
+        PlaybackLogExport(entries: trail.entries, omitted: trail.omittedEntries,
+            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            inventory: inventory)
+    }
+}
+
+struct PlaybackAuditInventory: Codable, Sendable {
+    struct AlbumCount: Codable, Identifiable, Sendable {
+        var id: Int { number }
+        let number: Int
+        let source: String
+        let readable: Int
+        let eligible: Int
+    }
+    let readableBeforeFilters: Int
+    let eligibleBySource: [String: Int]
+    let selectedSources: [String]
+    let photosAccess: String
+    let sourcesResolved: Bool
+    let albums: [AlbumCount]
+}
+
+struct PlaybackLogExport: Transferable, Sendable {
+    let entries: [PlaybackAuditTrail.Entry]
+    let omitted: Int
+    let build: String
+    let inventory: PlaybackAuditInventory?
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .json) { log in try log.data() }
+            .suggestedFileName("Canvas-playback-log")
+    }
+
+    func data() throws -> Data {
+        struct Report: Encodable {
+            let build: String
+            let earlierEntriesOmitted: Int
+            let frames: [PlaybackAuditTrail.Entry]
+            let inventory: PlaybackAuditInventory?
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(Report(build: build, earlierEntriesOmitted: omitted, frames: entries, inventory: inventory))
     }
 }
