@@ -911,12 +911,6 @@ enum OverlayPreviewGeometry {
 /// SwiftUI's size proposal prevents different portrait sources from receiving
 /// different implicit zoom factors.
 enum MediaFramingGeometry {
-    enum HorizontalAlignment: Equatable {
-        case leading
-        case center
-        case trailing
-    }
-
     struct Plan: Equatable {
         let mode: MediaFramingMode
         let renderedFrame: CGRect
@@ -952,66 +946,25 @@ enum MediaFramingGeometry {
         return max(0, min(1, 1 - visibleFraction))
     }
 
-    /// Apply exactly one framing decision to the current, display-oriented
-    /// rendition. A lone portrait in a pairing layout would lose both ends
-    /// if expanded across the entire landscape canvas. Explicit One Photo
-    /// still honors Fill, and horizontal pairs still cover both tiles.
-    static func resolvedMode(imageSize: CGSize, viewportSize: CGSize, preferred: MediaFramingMode,
-                     requestedLayout: LayoutStyle, selectedLayout: LayoutStyle) -> MediaFramingMode {
-        if selectedLayout == .pairHorizontal || selectedLayout == .portraitPair { return .fillZoom }
-        if requestedLayout.supportsPairing, selectedLayout == .single || selectedLayout == .fitBlurred,
-           viewportSize.width > viewportSize.height,
-           PairLayoutResolver.orientation(for: imageSize) == .portrait {
-            return .fitWithBorder
-        }
-        return preferred
-    }
-
+    // Pair tiles always contain the complete oriented source. Explicit
+    // single, vertical and collage layouts retain their framing preference.
     static func plan(
         imageSize: CGSize,
         viewportSize: CGSize,
         preferredMode: MediaFramingMode,
-        requestedLayout: LayoutStyle,
-        selectedLayout: LayoutStyle,
-        horizontalAlignment: HorizontalAlignment = .center
+        selectedLayout: LayoutStyle
     ) -> Plan {
         let fillCrop = cropFraction(imageSize: imageSize, viewportSize: viewportSize)
-        let mode = resolvedMode(imageSize: imageSize, viewportSize: viewportSize, preferred: preferredMode,
-                                requestedLayout: requestedLayout, selectedLayout: selectedLayout)
+        let mode: MediaFramingMode = selectedLayout == .pairHorizontal || selectedLayout == .portraitPair
+            ? .fitWithBorder : preferredMode
         let size = renderedSize(imageSize: imageSize, viewportSize: viewportSize, mode: mode)
-        let x: CGFloat
-        switch horizontalAlignment {
-        case .leading:
-            x = 0
-        case .center:
-            x = (viewportSize.width - size.width) / 2
-        case .trailing:
-            x = viewportSize.width - size.width
-        }
         let frame = CGRect(
-            x: x,
+            x: (viewportSize.width - size.width) / 2,
             y: (viewportSize.height - size.height) / 2,
             width: size.width,
             height: size.height
         )
-        return Plan(mode: mode, renderedFrame: frame, cropFraction: fillCrop)
-    }
-}
-
-/// A horizontal portrait pair is a pair of fixed tile viewports, not a
-/// centered stack of two independently-sized images. The first tile owns the
-/// leading edge of the pair. Keeping this decision separate from source
-/// dimensions makes the rule apply equally to 3:4, 2:3, 9:16, and unusual
-/// portrait sources.
-enum MediaTileAlignmentPolicy {
-    static func horizontalAlignment(
-        tilePosition: Int,
-        layout: LayoutStyle
-    ) -> MediaFramingGeometry.HorizontalAlignment {
-        guard layout == .pairHorizontal || layout == .portraitPair else {
-            return .center
-        }
-        return tilePosition == 0 ? .leading : .center
+        return Plan(mode: mode, renderedFrame: frame, cropFraction: mode == .fillZoom ? fillCrop : 0)
     }
 }
 
@@ -1205,6 +1158,8 @@ enum PlaybackQueueIdentity {
 /// playback, but it must not change what Back means for frames that already
 /// appeared on screen.
 struct PlaybackHistoryPosition: Equatable {
+    // Replay the published partner even after rotation or a library reorder.
+    var portraitPartnerID: String? = nil
     let queue: [CanvasMediaItem]
     let currentIndex: Int
 }
@@ -1254,6 +1209,11 @@ struct PlaybackNavigationHistory {
         return positions.indices.contains(nextCursor)
     }
 
+    mutating func updatePortraitPartner(_ id: String?) {
+        guard positions.indices.contains(cursor) else { return }
+        positions[cursor].portraitPartnerID = id
+    }
+
     mutating func reset(to position: PlaybackHistoryPosition) {
         positions = [position]
         cursor = 0
@@ -1278,7 +1238,7 @@ struct PlaybackNavigationHistory {
         // from availableItems. Share the array instead of retaining a full
         // independently rebuilt shuffle queue for every visited frame.
         guard let neighbor, neighbor.queue == position.queue else { return position }
-        return PlaybackHistoryPosition(queue: neighbor.queue, currentIndex: position.currentIndex)
+        return PlaybackHistoryPosition(portraitPartnerID: position.portraitPartnerID, queue: neighbor.queue, currentIndex: position.currentIndex)
     }
 
     mutating func move(direction: Int) -> PlaybackHistoryPosition? {
@@ -1310,6 +1270,25 @@ struct PlaybackGroupSelection: Equatable {
 /// uses the next/previous group start, so a paired frame is replaced as a
 /// complete unit instead of carrying one old tile into the next frame.
 enum PlaybackGroupResolver {
+    /// Keep each slide at its first member's position. Filling an earlier
+    /// open half never moves or consumes the intervening standalone slides.
+    static func portraitGroups(imageSizes: [CGSize], singleMediaIndices: Set<Int>) -> [[Int]] {
+        var groups: [[Int]] = []
+        var open: Int?
+        for index in imageSizes.indices {
+            if !singleMediaIndices.contains(index), PairLayoutResolver.orientation(for: imageSizes[index]) == .portrait {
+                if let slot = open {
+                    groups[slot].append(index)
+                    open = nil
+                    continue
+                }
+                open = groups.count
+            }
+            groups.append([index])
+        }
+        return groups
+    }
+
     static func selection(
         imageSizes: [CGSize],
         currentIndex: Int,
@@ -1325,13 +1304,11 @@ enum PlaybackGroupResolver {
         case .single, .fitBlurred, .intelligentFill, .solidBackground:
             return PlaybackGroupSelection(indices: [currentIndex])
         case .pairHorizontal, .pairVertical, .automatic, .portraitPair:
-            // Pairing is orientation-aware at the playback boundary too.
-            // The renderer cannot repair a mixed group after the queue has
-            // already loaded both assets, and Back/Next would otherwise skip
-            // or replay the landscape that was incorrectly used as a tile.
-            // PairLayoutResolver only needs the current item and its immediate
-            // neighbor. Scanning/copying the remaining library per group made
-            // every navigation quadratic for large photo libraries.
+            if layout.pairsPortraits(in: canvasSize) {
+                let groups = portraitGroups(imageSizes: imageSizes, singleMediaIndices: singleMediaIndices)
+                return PlaybackGroupSelection(indices: groups.first { $0.contains(currentIndex) } ?? [currentIndex])
+            }
+            // Vertical pairing stays adjacent.
             let next = currentIndex + 1
             let end = next < imageSizes.count && !singleMediaIndices.contains(next)
                 ? next + 1 : next
@@ -1370,6 +1347,9 @@ enum PlaybackGroupResolver {
         canvasSize: CGSize,
         singleMediaIndices: Set<Int> = []
     ) -> [Int] {
+        if layout.pairsPortraits(in: canvasSize) {
+            return portraitGroups(imageSizes: imageSizes, singleMediaIndices: singleMediaIndices).map { $0[0] }
+        }
         guard !imageSizes.isEmpty else { return [] }
         var starts: [Int] = []
         var cursor = 0
@@ -1397,16 +1377,19 @@ enum PlaybackGroupResolver {
         repeatEnabled: Bool,
         singleMediaIndices: Set<Int> = []
     ) -> Int? {
-        let starts = groupStarts(
-            imageSizes: imageSizes,
-            layout: layout,
-            canvasSize: canvasSize,
-            singleMediaIndices: singleMediaIndices
-        )
-        guard !starts.isEmpty else { return nil }
-        // Groups are contiguous, non-overlapping ranges. Their starts are
-        // enough to locate the current group without resolving them again.
-        let position = starts.lastIndex(where: { $0 <= currentIndex }) ?? 0
+        let starts: [Int]
+        let position: Int
+        if layout.pairsPortraits(in: canvasSize) {
+            let groups = portraitGroups(imageSizes: imageSizes, singleMediaIndices: singleMediaIndices)
+            guard let index = groups.firstIndex(where: { $0.contains(currentIndex) }) else { return nil }
+            starts = groups.map { $0[0] }
+            position = index
+        } else {
+            starts = groupStarts(imageSizes: imageSizes, layout: layout, canvasSize: canvasSize,
+                                 singleMediaIndices: singleMediaIndices)
+            guard !starts.isEmpty else { return nil }
+            position = starts.lastIndex(where: { $0 <= currentIndex }) ?? 0
+        }
 
         if direction > 0 {
             if position + 1 < starts.count { return starts[position + 1] }

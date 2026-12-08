@@ -210,27 +210,34 @@ struct SimulatorAlbumScenario: View {
 final class SimulatorCrossfadeMedia: ObservableObject {
     static let shared = SimulatorCrossfadeMedia()
     static let mixedAspects = ProcessInfo.processInfo.arguments.contains("--canvas-ui-mixed-aspects")
-    // Deliberately landscape catalog dimensions. The current rendition of
-    // the first item is a rotated Live still, the third an upright portrait.
-    static let items = ["rotated", "wide", "upright"].map { id in
-        CanvasMediaItem(id: id, source: .bundled, kind: id == "rotated" ? .livePhoto : .photo,
-            creationDate: nil, filename: id, isFavorite: false, pixelWidth: 480, pixelHeight: 320,
+    // The rotated primary has stale landscape metadata. Its partner has
+    // unknown dimensions and sits beyond two independent landscape slides.
+    static let items = ["rotated", "wide", "wide2", "upright", "odd"].map { id in
+        let size = id == "upright" ? CGSize.zero : id == "odd"
+            ? CGSize(width: 270, height: 480) : CGSize(width: 480, height: 320)
+        return CanvasMediaItem(id: id, source: .bundled, kind: id == "rotated" ? .livePhoto : .photo,
+            creationDate: nil, filename: id, isFavorite: false, pixelWidth: Int(size.width), pixelHeight: Int(size.height),
             albumTitle: "Fixture", appleAsset: nil, localURL: nil, contentHash: nil)
     }
     private var fixtures: [String: UIImage] = [:]
 
     private func fixture(_ id: String) -> UIImage {
         if let cached = fixtures[id] { return cached }
-        let portrait = id != "wide"
-        let size = portrait ? CGSize(width: 320, height: 480) : CGSize(width: 480, height: 320)
+        let portrait = !id.hasPrefix("wide")
+        let width: CGFloat = id == "odd" ? 270 : id == "upright" ? 360 : 320
+        let size = portrait ? CGSize(width: width, height: 480) : CGSize(width: 480, height: 320)
         let upright = UIGraphicsImageRenderer(size: size).image { context in
-            (portrait ? UIColor.cyan : .magenta).setFill()
+            (portrait ? (id == "upright" ? UIColor.blue : .cyan) : .magenta).setFill()
             context.fill(CGRect(origin: .zero, size: size))
             if portrait {
                 UIColor.yellow.setFill()
-                context.fill(CGRect(x: 0, y: 0, width: 320, height: 96))
+                context.fill(CGRect(x: 0, y: 0, width: width, height: 32))
                 UIColor.green.setFill()
-                context.fill(CGRect(x: 0, y: 384, width: 320, height: 96))
+                context.fill(CGRect(x: 0, y: 448, width: width, height: 32))
+                UIColor.red.setFill()
+                context.fill(CGRect(x: 0, y: 32, width: 16, height: 416))
+                UIColor.white.setFill()
+                context.fill(CGRect(x: width - 16, y: 32, width: 16, height: 416))
             }
             (id as NSString).draw(at: CGPoint(x: 32, y: 140), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 32)])
         }

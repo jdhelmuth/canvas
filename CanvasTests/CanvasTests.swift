@@ -470,7 +470,7 @@ final class CanvasTests: XCTestCase {
                 canvasSize: landscapeCanvas,
                 requestedLayout: .pairHorizontal
             ),
-            PairLayoutSelection(style: .single, indices: [0])
+            PairLayoutSelection(style: .pairHorizontal, indices: [0])
         )
 
         // On a portrait iPad, landscape photos are the compatible vertical
@@ -491,7 +491,7 @@ final class CanvasTests: XCTestCase {
                 layout: .pairHorizontal,
                 canvasSize: landscapeCanvas
             ),
-            [0, 1, 2, 4]
+            [0, 1, 3, 4]
         )
         XCTAssertEqual(
             CaptureDateOverlayGeometry.tileFrames(
@@ -504,23 +504,19 @@ final class CanvasTests: XCTestCase {
         )
     }
 
-    func testAutomaticPairingDoesNotSkipAnIncompatibleSinglePhoto() {
-        let portrait = CGSize(width: 900, height: 1400)
-        let landscape = CGSize(width: 1600, height: 900)
-        let canvasSize = CGSize(width: 1366, height: 1024)
-
-        XCTAssertEqual(
-            PairLayoutResolver.selection(imageSizes: [portrait, landscape, portrait], canvasSize: canvasSize).indices,
-            [0]
-        )
-        XCTAssertEqual(
-            PlaybackGroupResolver.groupStarts(
-                imageSizes: [portrait, landscape, portrait, portrait, landscape],
-                layout: .automatic,
-                canvasSize: canvasSize
-            ),
-            [0, 1, 2, 4]
-        )
+    func testPortraitPlanFillsEarlierHalfWithoutSkippingLandscapesOrVideo() {
+        let p = CGSize(width: 900, height: 1400), w = CGSize(width: 1600, height: 900)
+        let sizes = [p, w, w, p, p, w, p, p]
+        let canvas = CGSize(width: 1366, height: 1024)
+        let groups = PlaybackGroupResolver.portraitGroups(imageSizes: sizes, singleMediaIndices: [3])
+        XCTAssertEqual(groups, [[0, 4], [1], [2], [3], [5], [6, 7]])
+        XCTAssertEqual(groups.flatMap { $0 }.sorted(), Array(sizes.indices))
+        for layout in [LayoutStyle.automatic, .portraitPair, .pairHorizontal] {
+            XCTAssertEqual(PlaybackGroupResolver.groupStarts(imageSizes: sizes, layout: layout,
+                canvasSize: canvas, singleMediaIndices: [3]), [0, 1, 2, 3, 5, 6])
+            XCTAssertEqual(PlaybackGroupResolver.nextGroupIndex(imageSizes: sizes, currentIndex: 4,
+                direction: 1, layout: layout, canvasSize: canvas, repeatEnabled: false, singleMediaIndices: [3]), 1)
+        }
     }
 
     @MainActor
@@ -1221,12 +1217,12 @@ final class CanvasTests: XCTestCase {
         )
     }
 
-    func testLivePhotoIsSingleGroupBoundaryAndAdjacentGroupsRemainOrdered() {
+    func testVideosStaySingleAndSurroundingGroupsRemainOrdered() {
         let imageSizes = [
-            CGSize(width: 1170, height: 2532), // Live Photo: one UIKit tile
+            CGSize(width: 1170, height: 2532), // Video stays standalone
             CGSize(width: 900, height: 1400),
             CGSize(width: 1000, height: 1500),
-            CGSize(width: 2532, height: 1170), // another Live Photo boundary
+            CGSize(width: 2532, height: 1170), // another video
             CGSize(width: 800, height: 1200),
             CGSize(width: 700, height: 1000)
         ]
@@ -1444,104 +1440,39 @@ final class CanvasTests: XCTestCase {
         XCTAssertEqual(pair[1].frame.maxX, 1366, accuracy: 0.001)
     }
 
-    func testPortraitPairMediaPlansUseExplicitTileAlignmentInsideTheirViewports() {
-        let canvas = CGSize(width: 2388, height: 1668)
-        let sourceSizes = [
-            CGSize(width: 3024, height: 4032),
-            CGSize(width: 2880, height: 3840)
-        ]
-        let tiles = CaptureDateOverlayGeometry.tileFrames(
-            imageSizes: sourceSizes,
-            style: .automatic,
-            canvasSize: canvas,
-            spacing: 8
-        )
-
-        XCTAssertEqual(tiles.count, 2)
-        for (sourcePair, tile) in zip(sourceSizes.enumerated(), tiles) {
-            let sourceSize = sourcePair.element
-            let alignment = MediaTileAlignmentPolicy.horizontalAlignment(
-                tilePosition: sourcePair.offset,
-                layout: .pairHorizontal
-            )
-            let plan = MediaFramingGeometry.plan(
-                imageSize: sourceSize,
-                viewportSize: tile.frame.size,
-                preferredMode: .fillZoom,
-                requestedLayout: .automatic,
-                selectedLayout: .pairHorizontal,
-                horizontalAlignment: alignment
-            )
-
-            // The first tile owns the leading edge. The second remains
-            // centered, preserving its existing composition while both tiles
-            // still cover their full explicit viewports.
-            if sourcePair.offset == 0 {
-                XCTAssertEqual(plan.renderedFrame.minX, 0, accuracy: 0.001)
-            } else {
-                XCTAssertEqual(plan.renderedFrame.midX, tile.frame.width / 2, accuracy: 0.001)
+    func testPortraitHalvesContainEveryEdgeAcrossCommonRatiosAndSavedModes() {
+        let sources = [CGSize(width: 3024, height: 4032), CGSize(width: 2000, height: 3000),
+                       CGSize(width: 2268, height: 4032), CGSize(width: 1170, height: 2532)]
+        for canvas in [CGSize(width: 2388, height: 1668), CGSize(width: 1366, height: 1024)] {
+            for layout in [LayoutStyle.automatic, .portraitPair, .pairHorizontal] {
+                for gap in [CGFloat(0), 8] {
+                    let pair = CaptureDateOverlayGeometry.tileFrames(imageSizes: sources, style: layout, canvasSize: canvas, spacing: gap)
+                    let odd = CaptureDateOverlayGeometry.tileFrames(imageSizes: [sources[0]], style: layout, canvasSize: canvas, spacing: gap)
+                    XCTAssertEqual(odd, Array(pair.prefix(1)))
+                    XCTAssertEqual(pair.count, 2)
+                    XCTAssertEqual(pair[0].frame.maxX, (canvas.width - gap) / 2)
+                    XCTAssertEqual(pair[1].frame.minX, (canvas.width + gap) / 2)
+                    XCTAssertEqual(pair[0].frame.size, pair[1].frame.size)
+                    for tile in pair {
+                        for source in sources {
+                            for mode in MediaFramingMode.allCases {
+                                let plan = MediaFramingGeometry.plan(imageSize: source, viewportSize: tile.frame.size,
+                                    preferredMode: mode, selectedLayout: .pairHorizontal)
+                                let rect = plan.renderedFrame
+                                XCTAssertEqual(plan.mode, .fitWithBorder)
+                                XCTAssertEqual(plan.cropFraction, 0)
+                                XCTAssertEqual(rect.width / rect.height, source.width / source.height, accuracy: 0.0001)
+                                XCTAssertEqual(rect.midX, tile.frame.width / 2, accuracy: 0.001)
+                                XCTAssertEqual(rect.midY, tile.frame.height / 2, accuracy: 0.001)
+                                XCTAssertTrue(CGRect(origin: .zero, size: tile.frame.size).insetBy(dx: -0.001, dy: -0.001).contains(rect))
+                                XCTAssertTrue(abs(rect.width - tile.frame.width) < 0.001 || abs(rect.height - tile.frame.height) < 0.001)
+                            }
+                        }
+                    }
+                }
             }
-            XCTAssertEqual(plan.renderedFrame.midY, tile.frame.height / 2, accuracy: 0.001)
-            XCTAssertGreaterThanOrEqual(plan.renderedFrame.width, tile.frame.width - 0.001)
-            XCTAssertGreaterThanOrEqual(plan.renderedFrame.height, tile.frame.height - 0.001)
         }
-    }
-
-    func testPortraitPairAlignmentPolicyIsGlobalAcrossPortraitAspectRatios() {
-        let portraitSources = [
-            CGSize(width: 3024, height: 4032),
-            CGSize(width: 2000, height: 3000),
-            CGSize(width: 2268, height: 4032),
-            CGSize(width: 1440, height: 2560),
-            CGSize(width: 1170, height: 2532)
-        ]
-        let viewport = CGSize(width: 593, height: 834)
-
-        for source in portraitSources {
-            let firstTile = MediaFramingGeometry.plan(
-                imageSize: source,
-                viewportSize: viewport,
-                preferredMode: .fillZoom,
-                requestedLayout: .automatic,
-                selectedLayout: .pairHorizontal,
-                horizontalAlignment: MediaTileAlignmentPolicy.horizontalAlignment(
-                    tilePosition: 0,
-                    layout: .pairHorizontal
-                )
-            )
-            XCTAssertEqual(firstTile.renderedFrame.minX, 0, accuracy: 0.001)
-            XCTAssertGreaterThanOrEqual(firstTile.renderedFrame.maxX, viewport.width - 0.001)
-            XCTAssertGreaterThanOrEqual(firstTile.renderedFrame.maxY, viewport.height - 0.001)
-        }
-
-        XCTAssertEqual(
-            MediaTileAlignmentPolicy.horizontalAlignment(tilePosition: 1, layout: .pairHorizontal),
-            .center
-        )
-        XCTAssertEqual(
-            MediaTileAlignmentPolicy.horizontalAlignment(tilePosition: 0, layout: .pairVertical),
-            .center
-        )
-    }
-
-    func testHorizontalPortraitPairForcesFullBleedWhenSavedPreferenceIsFit() {
-        // This is the failure shape from the iPad report: a narrow 9:16
-        // portrait beside a wider 3:4 portrait. Pair tiles must fill both
-        // halves even when an older device still has Fit with border saved.
-        let viewport = CGSize(width: 1190, height: 1668)
-        let plan = MediaFramingGeometry.plan(
-            imageSize: CGSize(width: 1440, height: 2560),
-            viewportSize: viewport,
-            preferredMode: .fitWithBorder,
-            requestedLayout: .automatic,
-            selectedLayout: .pairHorizontal,
-            horizontalAlignment: .leading
-        )
-
-        XCTAssertEqual(plan.mode, .fillZoom)
-        XCTAssertEqual(plan.renderedFrame.minX, 0, accuracy: 0.001)
-        XCTAssertGreaterThanOrEqual(plan.renderedFrame.maxX, viewport.width - 0.001)
-        XCTAssertGreaterThanOrEqual(plan.renderedFrame.maxY, viewport.height - 0.001)
+        XCTAssertEqual(InteractivePhotoZoomPolicy.restingScale, 1)
     }
 
     func testCaptureDateBadgeStyleIsConsistentAndPersistable() {
@@ -1612,26 +1543,6 @@ final class CanvasTests: XCTestCase {
         XCTAssertLessThanOrEqual(fitSize.height, viewport.height + 0.0001)
     }
 
-    func testScreenshotSizedPortraitPairUsesOnlyMinimumCoverCropAtRest() {
-        // The reported iPad captures are 2388 x 1668, with two portrait tiles
-        // separated by a narrow gutter. A normal 3:4 source should lose only
-        // a thin strip at the sides, never most of the photo.
-        let screenshotTile = CGSize(width: 1190, height: 1668)
-        let source = CGSize(width: 3024, height: 4032)
-        let plan = MediaFramingGeometry.plan(
-            imageSize: source,
-            viewportSize: screenshotTile,
-            preferredMode: .fillZoom,
-            requestedLayout: .automatic,
-            selectedLayout: .pairHorizontal
-        )
-
-        XCTAssertEqual(plan.mode, .fillZoom)
-        XCTAssertEqual(InteractivePhotoZoomPolicy.restingScale, 1)
-        XCTAssertEqual(plan.renderedFrame.height, screenshotTile.height, accuracy: 0.001)
-        XCTAssertLessThan(plan.cropFraction, 0.06)
-    }
-
     func testInteractivePhotoZoomCannotPersistBelowOrBeyondSupportedRange() {
         XCTAssertEqual(InteractivePhotoZoomPolicy.scale(for: 0.2), 1)
         XCTAssertEqual(InteractivePhotoZoomPolicy.scale(for: 1), 1)
@@ -1639,138 +1550,19 @@ final class CanvasTests: XCTestCase {
         XCTAssertEqual(InteractivePhotoZoomPolicy.scale(for: 10), 4)
     }
 
-    func testAutomaticPortraitPairUsesOneExplicitFramingModeAcrossAspectRatios() {
-        let canvas = CGSize(width: 1194, height: 834)
-        let tiles = CaptureDateOverlayGeometry.tileFrames(
-            imageSizes: [
-                CGSize(width: 3024, height: 4032),
-                CGSize(width: 1440, height: 2560)
-            ],
-            style: .automatic,
-            canvasSize: canvas,
-            spacing: 8
-        )
-        let sources = [
-            CGSize(width: 3024, height: 4032),
-            CGSize(width: 1440, height: 2560)
-        ]
-
-        XCTAssertEqual(tiles.count, 2)
-        XCTAssertGreaterThan(
-            MediaFramingGeometry.cropFraction(imageSize: sources[1], viewportSize: tiles[1].frame.size),
-            0.18
-        )
-
-        for (source, tile) in zip(sources, tiles) {
-            let plan = MediaFramingGeometry.plan(
-                imageSize: source,
-                viewportSize: tile.frame.size,
-                preferredMode: .fillZoom,
-                requestedLayout: .automatic,
-                selectedLayout: .pairHorizontal
-            )
-            XCTAssertEqual(plan.mode, .fillZoom)
-            XCTAssertEqual(plan.renderedFrame.midX, tile.frame.width / 2, accuracy: 0.0001)
-            XCTAssertEqual(plan.renderedFrame.midY, tile.frame.height / 2, accuracy: 0.0001)
-            XCTAssertGreaterThanOrEqual(plan.renderedFrame.width, tile.frame.width - 0.0001)
-            XCTAssertGreaterThanOrEqual(plan.renderedFrame.height, tile.frame.height - 0.0001)
-        }
-    }
-
-    func testPortraitPairFramingIsGlobalAcrossAspectRatiosAndOrientations() {
-        let portraitSources = [
-            CGSize(width: 3024, height: 4032), // 3:4 camera photo
-            CGSize(width: 2000, height: 3000), // 2:3 camera photo
-            CGSize(width: 2268, height: 4032), // 9:16 camera photo
-            CGSize(width: 1440, height: 2560), // 9:16 alternate source
-            CGSize(width: 1170, height: 2532)  // extra-tall phone capture
-        ]
-        let landscapeSources = [
-            CGSize(width: 4032, height: 3024), // 4:3 camera photo
-            CGSize(width: 3000, height: 2000), // 3:2 camera photo
-            CGSize(width: 2560, height: 1440), // 16:9 alternate source
-            CGSize(width: 2532, height: 1170)  // extra-wide phone capture
-        ]
-        let pairCanvases: [(canvas: CGSize, style: LayoutStyle, selected: LayoutStyle, sources: [CGSize])] = [
-            (CGSize(width: 1194, height: 834), .automatic, .pairHorizontal, portraitSources),
-            // A portrait iPad uses landscape sources for its compatible
-            // vertical pair; portrait sources remain solo there.
-            (CGSize(width: 834, height: 1194), .pairVertical, .pairVertical, landscapeSources)
-        ]
-
-        for pair in pairCanvases {
-            let tiles = CaptureDateOverlayGeometry.tileFrames(
-                imageSizes: [pair.sources[0], pair.sources[1]],
-                style: pair.style,
-                canvasSize: pair.canvas,
-                spacing: 8
-            )
-            XCTAssertEqual(tiles.count, 2)
-
-            for source in pair.sources {
-                for tile in tiles {
-                    let fillPlan = MediaFramingGeometry.plan(
-                        imageSize: source,
-                        viewportSize: tile.frame.size,
-                        preferredMode: .fillZoom,
-                        requestedLayout: pair.style,
-                        selectedLayout: pair.selected
-                    )
-
-                    XCTAssertEqual(fillPlan.mode, .fillZoom)
-                    XCTAssertEqual(fillPlan.renderedFrame.midX, tile.frame.width / 2, accuracy: 0.0001)
-                    XCTAssertEqual(fillPlan.renderedFrame.midY, tile.frame.height / 2, accuracy: 0.0001)
-                    XCTAssertLessThanOrEqual(fillPlan.renderedFrame.minX, 0.0001)
-                    XCTAssertGreaterThanOrEqual(fillPlan.renderedFrame.maxX, tile.frame.width - 0.0001)
-                    XCTAssertLessThanOrEqual(fillPlan.renderedFrame.minY, 0.0001)
-                    XCTAssertGreaterThanOrEqual(fillPlan.renderedFrame.maxY, tile.frame.height - 0.0001)
-
-                    let fitPlan = MediaFramingGeometry.plan(
-                        imageSize: source,
-                        viewportSize: tile.frame.size,
-                        preferredMode: .fitWithBorder,
-                        requestedLayout: pair.style,
-                        selectedLayout: pair.selected
-                    )
-
-                    if pair.selected == .pairHorizontal {
-                        // Horizontal portrait pairs are intentionally full
-                        // bleed even when the saved preference is Fit.
-                        XCTAssertEqual(fitPlan.mode, .fillZoom)
-                        XCTAssertLessThanOrEqual(fitPlan.renderedFrame.minX, 0.0001)
-                        XCTAssertGreaterThanOrEqual(fitPlan.renderedFrame.maxX, tile.frame.width - 0.0001)
-                        XCTAssertLessThanOrEqual(fitPlan.renderedFrame.minY, 0.0001)
-                        XCTAssertGreaterThanOrEqual(fitPlan.renderedFrame.maxY, tile.frame.height - 0.0001)
-                    } else {
-                        XCTAssertEqual(fitPlan.mode, .fitWithBorder)
-                        XCTAssertGreaterThanOrEqual(fitPlan.renderedFrame.minX, -0.0001)
-                        XCTAssertLessThanOrEqual(fitPlan.renderedFrame.maxX, tile.frame.width + 0.0001)
-                        XCTAssertGreaterThanOrEqual(fitPlan.renderedFrame.minY, -0.0001)
-                        XCTAssertLessThanOrEqual(fitPlan.renderedFrame.maxY, tile.frame.height + 0.0001)
-                    }
-                }
+    func testVerticalPairsAndIndependentPresetsRetainFramingChoice() {
+        for layout in [LayoutStyle.pairVertical, .single, .collageThree, .gridFour] {
+            for mode in MediaFramingMode.allCases {
+                let plan = MediaFramingGeometry.plan(imageSize: CGSize(width: 1600, height: 900),
+                    viewportSize: CGSize(width: 768, height: 512), preferredMode: mode,
+                    selectedLayout: layout)
+                XCTAssertEqual(plan.mode, mode)
+                XCTAssertEqual(plan.renderedFrame.midX, 384, accuracy: 0.001)
+                XCTAssertEqual(plan.renderedFrame.midY, 256, accuracy: 0.001)
+                if mode == .fillZoom { XCTAssertGreaterThan(plan.cropFraction, 0) }
+                else { XCTAssertEqual(plan.cropFraction, 0) }
             }
         }
-    }
-
-    func testTallPortraitFillPlanHasNoLeadingInsetWhenPlacedFromTopLeadingOrigin() {
-        // This is the exact geometry reported by the physical iPad probe for
-        // the recurring 2268x4032 source. A fill plan must touch both tile
-        // sides when its origin is applied explicitly by LayoutCanvas.
-        let viewport = CGSize(width: 593, height: 834)
-        let plan = MediaFramingGeometry.plan(
-            imageSize: CGSize(width: 2268, height: 4032),
-            viewportSize: viewport,
-            preferredMode: .fillZoom,
-            requestedLayout: .automatic,
-            selectedLayout: .pairHorizontal,
-            horizontalAlignment: .leading
-        )
-
-        XCTAssertEqual(plan.mode, .fillZoom)
-        XCTAssertEqual(plan.renderedFrame.minX, 0, accuracy: 0.001)
-        XCTAssertEqual(plan.renderedFrame.maxX, viewport.width, accuracy: 0.001)
-        XCTAssertLessThan(plan.renderedFrame.minY, 0)
     }
 
     func testFitBlurredFallbackRespectsForegroundFramingPreference() {
@@ -1778,7 +1570,6 @@ final class CanvasTests: XCTestCase {
             imageSize: CGSize(width: 4032, height: 3024),
             viewportSize: CGSize(width: 1366, height: 1024),
             preferredMode: .fillZoom,
-            requestedLayout: .automatic,
             selectedLayout: .fitBlurred
         )
         XCTAssertEqual(fillPlan.mode, .fillZoom)
@@ -1789,7 +1580,6 @@ final class CanvasTests: XCTestCase {
             imageSize: CGSize(width: 4032, height: 3024),
             viewportSize: CGSize(width: 1366, height: 1024),
             preferredMode: .fitWithBorder,
-            requestedLayout: .automatic,
             selectedLayout: .fitBlurred
         )
         XCTAssertEqual(fitPlan.mode, .fitWithBorder)
@@ -1821,7 +1611,7 @@ final class CanvasTests: XCTestCase {
             let selected = LayoutCanvasSelectionResolver.selection(style: layout,
                 imageSizes: [image.canvasDisplaySize], canvasSize: canvas)
             return MediaFramingGeometry.plan(imageSize: image.canvasDisplaySize, viewportSize: canvas,
-                preferredMode: .fillZoom, requestedLayout: layout, selectedLayout: selected.style).mode
+                preferredMode: .fillZoom, selectedLayout: selected.style).mode
         }
         for orientation in [UIImage.Orientation.left, .right, .leftMirrored, .rightMirrored] {
             let rotated = UIImage(cgImage: raw, scale: 2, orientation: orientation)

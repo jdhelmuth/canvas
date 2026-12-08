@@ -1,31 +1,23 @@
-# Landscape portrait framing and swipe playback
+# Landscape portrait pairing and Crossfade
 
-The control used the 1.0.12 (87) player at `02ec1bc`. The simulator fixture replaces the media provider after Home → Start your frame. It supplies a rotated Live still with motion off, a landscape, and an upright portrait. Both portraits have yellow and green edge bands, a cyan center and deliberately landscape catalog dimensions. The landscape has a magenta center. No Photos album is required.
+## Build 87 control
 
-## What the controls distinguish
+The control used the 1.0.12 (87) player at `02ec1bc` with synthetic media after Home → Start your frame on a 13-inch landscape iPad Pro simulator. Both an upright portrait and a rotated Live still with motion off arrived intact. Automatic with Fill lost the top and bottom of each. The player only checked the next item, treated Live stills as standalone, filled the display for unmatched portraits and forced cover cropping even inside horizontal pairs.
 
-- With Automatic and Fill, both complete portrait inputs lost both edge bands. UIKit already reports display-oriented dimensions. Rotating those dimensions again or trusting the catalog over the current rendition would misclassify valid edits. The player applied Fill to the entire landscape viewport when no pair was available. Live stills always have a solo viewport.
-- The Apple still request uses aspect fit and a square size bound. The reproduction supplied intact pixels directly, so neither a cropped PhotoKit response nor a specific EXIF value is necessary. An already cropped final image cannot be reconstructed from a screenshot or thumbnail. The original asset and actual PhotoKit deliveries remain unknown.
-- A delayed destination left the prior image visible. On delivery the swipe selected a directional slide even with Crossfade selected. A fitted portrait's dark margins can therefore travel across the subject. The timer already selected Crossfade. Testing overlapping fades also showed why replacing the backing image before a fade finishes can dim a frame.
+UIKit reports display-oriented dimensions. Rotating those dimensions again would misclassify some photos. The Apple still request already uses aspect fit. Neither a cropped delivery nor a particular EXIF value was necessary to reproduce the crop. The original photo and its PhotoKit responses were unavailable.
 
-## Playback rules
+Delaying delivery held the outgoing image. On arrival a swipe overrode Crossfade with a directional slide. With Fit selected a dark margin crossed the center in both directions. The control recording had 39 near-black center samples in 488 frames and no blends. This reproduced a moving black band. A whole-screen blank on the original device remains unconfirmed. Timed advances already selected Crossfade, but overlapping fades could lose their opaque backing too early.
 
-Fit a solo portrait in a landscape pairing layout. Resolve this using the displayed rendition, including the Live still before reducing its layout to one tile. Preserve explicit One Photo framing, full-bleed horizontal pairs, ordinary landscape framing and capture-date placement.
+## Current behavior
 
-A conflicting transient preview waits behind the visible frame. Final deliveries decide the current aspect. Close the preview callback window when that request returns, even if companion work continues in the same navigation generation.
+- Automatic, Portrait Pair and horizontal pairing on a landscape display fit each portrait inside one equal half, allowing for the configured center gap. An odd or unavailable partner leaves the right half neutral. Explicit single, vertical and collage framing choices remain independent. No preference migration is required.
+- Walk the stable cycle in order. Fill the first open portrait slot from later eligible stills, including Live Photos. Only published IDs count as seen. Intervening landscapes and videos keep their turns. History records the actual partner, so Back and Forward can replay a pair across refreshes and cycle changes.
+- Prefer decoded display dimensions. Check possible partners against the current rendition before publication. If needed, probe catalog landscapes with small local aspect-fit images. This avoids downloading a library to find a rotated edit. Cloud-only edits with misleading dimensions may remain undiscovered until their own turn. Already cropped source pixels cannot be recovered.
+- Stop starting further companion requests after four seconds in a pass. A request already in progress keeps its normal timeout. An incomplete search can continue on the existing repair cadence. Failed items remain eligible. An exact historical pair waits behind the visible slide on transient failure.
+- Reject stale callbacks and conflicting degraded thumbnails. Start the fade when the incoming view mounts. Keep each backing surface until animation completion, including across overlapping timer steps. Live motion has the decoded still underneath. With motion disabled only the still renders.
 
-Use a stable view identity for each visit. Start the animation when the new surface mounts. During overlapping fades, completion removes only older surfaces behind that visit. An HQ upgrade keeps the same identity. Animated Live Photos have their decoded still underneath while the independent motion request is pending or fails.
+## Regression checks
 
-## Regression coverage
+The landscape swipe UI test starts the regular slideshow with a synthetic provider. A rotated 2:3 Live still and a 3:4 portrait straddle two landscapes in the queue. Four colored bands identify each source edge. The test checks the independently calculated bounds, both halves during delayed forward and reverse blends, the restored pair, both landscapes and the final 9:16 half. The empty right half is intentionally dark. Sample inside the photos at 25% and 75% of display width and 62% of height. Screen recordings can omit display refreshes.
 
-Run the landscape swipe and cached reversal tests in `CanvasUITests` on the dedicated iPad, along with the existing timer, overlap, preview and recovery tests. The landscape test checks both bands, holds each destination, and samples below the labels in displayed screenshot coordinates. Blue must stay bright through both directions and intermediate red/green values must demonstrate a blend. Legitimate dark portrait margins are outside that sample. The playback tests also cover contradictory thumbnails, late callbacks during pairing, cache hits, rapid reversal and route identity.
-
-These are synthetic delivery and rendering checks. They do not exercise physical-device iCloud timing or native Live motion delivery.
-
-## Recorded comparison
-
-On the 13-inch iPad Pro simulator running iPadOS 27.2, the build 87 Fill control cropped both portraits. A separate build 87 Fit control exposed the moving black margin in both swipe directions. In its recording, 39 of 488 frames had a near-black center sample and none showed a blend. This reproduced a moving black band, without establishing a whole-screen blank on the reported device.
-
-With the fix and Fill selected, both edge markers were visible and the center stayed bright through all 489 recorded frames, including 140 blends. The sample was centered horizontally at 62% of display height, below the fixture text. Near-black means every channel below 25 out of 255. A blend has red and green between 38 and 217 and blue above 235. Minimum blue was 252. These counts describe captured video frames, which can omit display refreshes.
-
-The local runs used a temporary simulator bundle identifier so the existing Canvas installation and its settings were left alone. The release project identifiers and build number are unchanged.
+Run the cached reversal, failure, timer overlap, preview, navigation and overlay tests alongside it. Model coverage includes longer gaps, video, rotation, restart, edits, missing dimensions, cancellation and complete cycles. Local verification uses a temporary simulator bundle identifier to preserve the installed app. Physical iCloud timing and native Live motion still require device verification.

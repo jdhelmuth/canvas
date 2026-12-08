@@ -1385,12 +1385,13 @@ final class PhotoLibraryService: NSObject, ObservableObject, PHPhotoLibraryChang
         for asset: PHAsset,
         targetSize: CGSize,
         contentMode: PHImageContentMode = PhotoLibraryService.displayImageContentMode,
+        localProbe: Bool = false,
         onPreview: ((UIImage) -> Void)? = nil
     ) async throws -> PhotoImageResult {
         let request = PhotoImageRequest()
         if let onPreview { request.installPreviewHandler(onPreview) }
         let timeout = Task {
-            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            do { try await Task.sleep(for: .seconds(localProbe ? 1 : 60)) } catch { return }
             request.finishUsingPreviewIfNeeded()
         }
         defer { timeout.cancel() }
@@ -1405,7 +1406,7 @@ final class PhotoLibraryService: NSObject, ObservableObject, PHPhotoLibraryChang
                 let options = PHImageRequestOptions()
                 options.deliveryMode = .opportunistic
                 options.resizeMode = .fast
-                options.isNetworkAccessAllowed = true
+                options.isNetworkAccessAllowed = !localProbe
                 let requestID = manager.requestImage(for: asset, targetSize: targetSize, contentMode: contentMode, options: options) { image, info in
                     if info?[PHImageCancelledKey] as? Bool == true {
                         request.finish(.failure(CancellationError()))
@@ -2296,9 +2297,9 @@ final class AssetImageLoader: ObservableObject {
         }
     }
 
-    func image(for asset: PHAsset, service: PhotoLibraryService, size: CGSize, onPreview: ((UIImage) -> Void)? = nil) async -> UIImage? {
+    func image(for asset: PHAsset, service: PhotoLibraryService, size: CGSize, expectedOrientation: PairMediaOrientation = .unknown, onPreview: ((UIImage) -> Void)? = nil) async -> UIImage? {
         let key = AssetImageCacheKey.apple(identifier: asset.localIdentifier, modificationDate: asset.modificationDate, libraryRevision: service.libraryRevision, size: size)
-        return await image(forKey: key) {
+        return await image(forKey: key, expectedOrientation: expectedOrientation) {
             try await service.requestImage(
                 for: asset,
                 targetSize: size,
@@ -2308,24 +2309,29 @@ final class AssetImageLoader: ObservableObject {
         }
     }
 
-    func image(forKey key: NSString, request: () async throws -> PhotoImageResult) async -> UIImage? {
+    func image(forKey key: NSString, expectedOrientation: PairMediaOrientation = .unknown, request: () async throws -> PhotoImageResult) async -> UIImage? {
         if let cached = cache.object(forKey: key) { return cached }
         do {
             let result = try await request()
             guard !Task.isCancelled else { return nil }
+            // A timeout or error can promote a degraded thumbnail to the
+            // terminal result. Never let a conflicting crop replace a known
+            // aspect. A final rendition may legitimately reflect an edit.
+            if result.isDegraded, expectedOrientation != .unknown,
+               PairLayoutResolver.orientation(for: result.image.canvasDisplaySize) != expectedOrientation { return nil }
             // Keep degraded fallback visible, but retry HQ on the next load.
             if !result.isDegraded { store(result.image, forKey: key) }
             return result.image
         } catch { return nil }
     }
-    func image(for item: CanvasMediaItem, service: PhotoLibraryService, size: CGSize, onPreview: ((UIImage) -> Void)? = nil) async -> UIImage? {
+    func image(for item: CanvasMediaItem, service: PhotoLibraryService, size: CGSize, expectedOrientation: PairMediaOrientation = .unknown, onPreview: ((UIImage) -> Void)? = nil) async -> UIImage? {
         let key = AssetImageCacheKey.local(item: item, size: size)
         if let cached = cache.object(forKey: key) { return cached }
         var image: UIImage?
         if let asset = item.appleAsset {
             // The asset-keyed path already owns the cache entry. Avoid adding
             // a second key for the same decoded UIImage on every Apple item.
-            return await self.image(for: asset, service: service, size: size, onPreview: onPreview)
+            return await self.image(for: asset, service: service, size: size, expectedOrientation: expectedOrientation, onPreview: onPreview)
         } else if let url = item.localURL, item.kind == .video {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             generator.appliesPreferredTrackTransform = true

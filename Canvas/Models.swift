@@ -53,6 +53,10 @@ enum TransitionStyle: String, Codable, CaseIterable, Identifiable {
 enum LayoutStyle: String, Codable, CaseIterable, Identifiable {
     case automatic, single, fitBlurred, intelligentFill, solidBackground, pairHorizontal, pairVertical, portraitPair, collageThree, gridFour
 
+    func pairsPortraits(in size: CGSize) -> Bool {
+        size.width > size.height && [.automatic, .portraitPair, .pairHorizontal].contains(self)
+    }
+
     var supportsPairing: Bool {
         [.automatic, .portraitPair, .pairHorizontal, .pairVertical].contains(self)
     }

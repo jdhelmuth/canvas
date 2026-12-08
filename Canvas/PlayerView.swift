@@ -73,6 +73,7 @@ struct PlayerView: View {
                     Text("asset=\(model.currentAsset?.id ?? "none");firstGroup=\(fixtureFirstGroupCount);group=\(model.layoutAssets.count);index=\(model.currentIndex);queue=\(model.queueCount);frame=\(model.displayedFrame?.id.uuidString ?? "none");seen=\(ShuffleCycleStore().load()?.displayedIDs.count ?? 0);warning=\(playbackStatusMessage == nil ? 0 : 1);checking=\(store.library.checkingAlbums ? 1 : 0);resolved=\(store.library.selectionsAreResolved(store.settings.selectedAlbums) ? 1 : 0);settingsWarning=\(store.library.selectionWarning(for: store.settings.selectedAlbums) == nil ? 0 : 1)")
                         .font(.caption2).padding().background(.white).foregroundStyle(.black)
                         .accessibilityIdentifier("fixture-player-state")
+                        .padding(.bottom, ProcessInfo.processInfo.arguments.contains("--canvas-ui-mixed-aspects") ? 110 : 0)
                 }
             }
 #endif
@@ -464,13 +465,9 @@ struct PlayerView: View {
         gestureScale: CGFloat
     ) -> some View {
         let item = frame.asset
-        // Live surfaces always render a single tile. Resolve their framing
-        // against the requested layout before reducing it to .single.
-        let preferred = frame.preservesIncompletePair ? MediaFramingMode.fitWithBorder : store.settings.effectiveFramingMode
-        let framing = item.kind == .livePhoto
-            ? MediaFramingGeometry.resolvedMode(imageSize: frame.image.canvasDisplaySize, viewportSize: size,
-                preferred: preferred, requestedLayout: store.settings.layout, selectedLayout: .single)
-            : preferred
+        let framing = frame.preservesIncompletePair ? MediaFramingMode.fitWithBorder : store.settings.effectiveFramingMode
+        let portraitTiles = fullscreenLayout.pairsPortraits(in: size)
+            && PairLayoutResolver.orientation(for: frame.image.canvasDisplaySize) == .portrait
         if item.kind == .video, let asset = item.appleAsset {
             ZStack {
                 playbackBackdrop(for: frame)
@@ -495,7 +492,7 @@ struct PlayerView: View {
                 )
                 singleSurfaceCaptureDate(for: frame, in: size)
             }
-        } else if item.kind == .livePhoto, store.settings.filters.animateLivePhotos, let asset = item.appleAsset {
+        } else if !portraitTiles, item.kind == .livePhoto, store.settings.filters.animateLivePhotos, let asset = item.appleAsset {
             ZStack {
                 // Motion loads independently. The decoded still remains a
                 // complete surface on slow, failed or cancelled Live requests.
@@ -514,9 +511,7 @@ struct PlayerView: View {
                 singleSurfaceCaptureDate(for: frame, in: size)
             }
         } else {
-            // Live Photos keep their solo frame and queue position when
-            // motion is off, even in a multi-photo layout.
-            let stillLayout: LayoutStyle = item.kind == .livePhoto ? .single : fullscreenLayout
+            let stillLayout: LayoutStyle = item.kind == .livePhoto && !portraitTiles ? .single : fullscreenLayout
             ZStack(alignment: .topLeading) {
                 LayoutCanvas(
                     images: frame.layoutImages,
@@ -533,6 +528,24 @@ struct PlayerView: View {
                     overlaySettings: store.settings.overlays
                 )
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .overlay(alignment: .topLeading) {
+                    if portraitTiles && store.settings.filters.animateLivePhotos {
+                        let tiles = CaptureDateOverlayGeometry.tileFrames(
+                            imageSizes: frame.layoutImages.map(\.canvasDisplaySize), style: stillLayout,
+                            canvasSize: size, spacing: CGFloat(store.settings.spacing))
+                        ForEach(tiles, id: \.index) { tile in
+                            if frame.layoutAssets[tile.index].kind == .livePhoto,
+                               let asset = frame.layoutAssets[tile.index].appleAsset {
+                                LivePhotoAssetView(asset: asset, isPlaying: playsLivePhoto,
+                                    loop: store.settings.loopLivePhotos, muted: store.settings.videoMuted,
+                                    framingMode: .fitWithBorder)
+                                    .id(asset.localIdentifier)
+                                    .frame(width: tile.frame.width, height: tile.frame.height)
+                                    .offset(x: tile.frame.minX, y: tile.frame.minY)
+                            }
+                        }
+                    }
+                }
                 .scaleEffect(gestureScale)
                 // Capture dates live in final device/tile coordinates and are
                 // never scaled by a pinch gesture.

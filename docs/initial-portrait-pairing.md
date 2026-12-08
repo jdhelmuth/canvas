@@ -1,5 +1,7 @@
 # First-render portrait pairing
 
+This is the historical build 83 investigation. The [landscape playback rules](landscape-playback.md) supersede its adjacent-only grouping and solo fallback.
+
 Base: recovery commit `1f928744d68adf1a9161d57266f2fcc909e11c5b`, TestFlight 1.0.11 (83).
 
 The first frame could differ from the frame reconstructed after a swipe:

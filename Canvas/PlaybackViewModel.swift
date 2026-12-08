@@ -41,6 +41,7 @@ final class PlaybackViewModel: ObservableObject {
     private var libraryIsComplete: ((CanvasSettings) -> Bool)?
     private var waitingForAlbums = false
     private var imageLoader: ((CanvasMediaItem, CGSize) async -> UIImage?)?
+    private var localAspectProbe: ((CanvasMediaItem) async -> CGSize?)?
     private var previewImageLoader: ((CanvasMediaItem, CGSize, @escaping (UIImage) -> Void) async -> UIImage?)?
     private var overlayMetadataLoader: ((CanvasMediaItem) async -> (caption: String?, placeName: String?))?
     private var prefetchImages: (([CanvasMediaItem], CGSize) -> Void)?
@@ -48,6 +49,7 @@ final class PlaybackViewModel: ObservableObject {
     private var companionRetryTask: Task<Void, Never>?
     private var companionRetryGeneration: Int?
     private var needsCompanionRepair = false
+    private var resumeCompanionSearch: (primary: String, candidate: String)?
     private var displayedImageIsPreview = false
     private var sessionActive = true
     private var reloadTask: Task<Void, Never>?
@@ -62,6 +64,10 @@ final class PlaybackViewModel: ObservableObject {
     private var futureQueue: [CanvasMediaItem] = []
     private var timerTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
+    // Ordered playback needs the same publication-based coverage as shuffle:
+    // jumping past the second portrait would skip every intervening slide.
+    private var orderedDisplayed = Set<String>()
+    private var deferredIDs = Set<String>()
     private var shuffleCycle = ShuffleCycle()
     private var cycleStore: ShuffleCycleStore?
     private var restoredCycle = false
@@ -137,6 +143,7 @@ final class PlaybackViewModel: ObservableObject {
         settings: CanvasSettings = .init(),
         mediaItems: ((CanvasSettings) -> [CanvasMediaItem])? = nil,
         imageLoader: ((CanvasMediaItem, CGSize) async -> UIImage?)? = nil,
+        localAspectProbe: ((CanvasMediaItem) async -> CGSize?)? = nil,
         previewImageLoader: ((CanvasMediaItem, CGSize, @escaping (UIImage) -> Void) async -> UIImage?)? = nil,
         overlayMetadataLoader: ((CanvasMediaItem) async -> (caption: String?, placeName: String?))? = nil,
         recoveryDelay: Duration = .seconds(30),
@@ -146,6 +153,7 @@ final class PlaybackViewModel: ObservableObject {
         self.settings = settings
         self.mediaItems = mediaItems
         self.imageLoader = imageLoader
+        self.localAspectProbe = localAspectProbe
         self.previewImageLoader = previewImageLoader
         self.overlayMetadataLoader = overlayMetadataLoader
         self.recoveryDelay = recoveryDelay
@@ -173,9 +181,25 @@ final class PlaybackViewModel: ObservableObject {
                 + BundledPhotoLibrary.items(for: settings.selectedAlbums, filters: settings.filters)
             )
         }
-        imageLoader = { item, size in await loader.image(for: item, service: library, size: size) }
-        previewImageLoader = { item, size, onPreview in
-            await loader.image(for: item, service: library, size: size, onPreview: onPreview)
+        imageLoader = { [weak self] item, size in
+            await loader.image(for: item, service: library, size: size,
+                               expectedOrientation: self?.expectedOrientation(for: item) ?? .unknown)
+        }
+        // If the catalog has no remaining portrait, a local current rendition
+        // can still reveal a rotated or edited partner. Never download the
+        // intervening landscapes just to classify them.
+        localAspectProbe = { item in
+            let size = CGSize(width: 160, height: 160)
+            if let asset = item.appleAsset {
+                guard let result = try? await library.requestImage(for: asset, targetSize: size, localProbe: true),
+                      !result.isDegraded else { return nil }
+                return result.image.canvasDisplaySize
+            }
+            return await loader.image(for: item, service: library, size: size)?.canvasDisplaySize
+        }
+        previewImageLoader = { [weak self] item, size, onPreview in
+            await loader.image(for: item, service: library, size: size,
+                               expectedOrientation: self?.expectedOrientation(for: item) ?? .unknown, onPreview: onPreview)
         }
 #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
@@ -230,7 +254,10 @@ final class PlaybackViewModel: ObservableObject {
         companionRetryTask?.cancel()
         companionRetryTask = nil
         needsCompanionRepair = false
+        resumeCompanionSearch = nil
         decodedImageSizes = [:]
+        orderedDisplayed.removeAll()
+        deferredIDs.removeAll()
         pendingReload = false
         pendingSettings = nil
         pendingQueueRebuild = false
@@ -310,6 +337,8 @@ final class PlaybackViewModel: ObservableObject {
         let assets = mediaItems(settings)
         availableItems = Dictionary(assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if rebuildQueue {
+            orderedDisplayed.removeAll()
+            deferredIDs.removeAll()
             navigationHistory = PlaybackNavigationHistory()
             pendingNavigationDirection = nil
             unpublishedRetryPosition = nil
@@ -426,7 +455,8 @@ final class PlaybackViewModel: ObservableObject {
         waitingForAlbums = false
 
         if canPreserveFrame && !isRecovering && !pendingFrameReload,
-           !changedSizes.isEmpty, previousGroupIDs != currentGroupIndices.map({ queue[$0].id }) {
+           (!changedSizes.isEmpty || (pairsPortraits && layoutAssets.count == 1)),
+           previousGroupIDs != currentGroupIndices.map({ queue[$0].id }) {
             // The identities survived, but late dimensions changed the group.
             // Reuse the visible primary and repair its companions in place.
             pendingLayoutRefresh = true
@@ -565,10 +595,7 @@ final class PlaybackViewModel: ObservableObject {
         scheduleLoad(generation: loadGeneration, transitionSeed: 1, gestureDirection: 0)
     }
 
-    /// Horizontal gestures and timed steps navigate by displayed groups for
-    /// stills, including one-photo groups adjacent to a pair or collage.
-    /// Video and Live Photo surfaces remain one media item because they are
-    /// rendered as a single UIKit surface.
+    /// Gestures and timed steps share the same published route.
     @discardableResult
     func navigateByDisplayedGroup(direction: Int, gestureDirection: Int = 0) -> Bool {
         guard sessionActive, playbackAllowed, !pendingLayoutRefresh, !pendingFrameReload else { return false }
@@ -616,6 +643,34 @@ final class PlaybackViewModel: ObservableObject {
         }
         if settings.queueMode == .shuffle && direction > 0 {
             return advanceShuffle(gestureDirection: gestureDirection)
+        }
+
+        if direction > 0, settings.layout.supportsPairing {
+            queue = futureQueue
+            let pending = queue.indices.filter { !orderedDisplayed.contains(queue[$0].id) }
+            if let next = pending.first(where: { !deferredIDs.contains(queue[$0].id) }) ?? pending.first {
+                return advance(direction: direction, targetIndex: next, gestureDirection: gestureDirection)
+            }
+            guard settings.repeatEnabled, !queue.isEmpty else {
+                isPlaying = false
+                cancelTimer()
+                return false
+            }
+            orderedDisplayed.removeAll()
+            deferredIDs.removeAll()
+            return advance(direction: direction, targetIndex: 0, gestureDirection: gestureDirection)
+        }
+
+        if direction < 0, pairsPortraits {
+            // Extend the beginning of history from the last unvisited unit.
+            // Exclude already paired companions even when they are far away.
+            let remaining = queue.indices.filter { !cycleDisplayed.contains(queue[$0].id) }
+            let indices = remaining.isEmpty ? Array(queue.indices) : remaining
+            let groups = PlaybackGroupResolver.portraitGroups(
+                imageSizes: indices.map { imageSize(for: queue[$0]) },
+                singleMediaIndices: Set(indices.indices.filter { queue[indices[$0]].kind == .video }))
+            guard let start = groups.last?.first else { return false }
+            return advance(direction: direction, targetIndex: indices[start], gestureDirection: gestureDirection)
         }
 
         if direction > 0, settings.queueMode != .shuffle,
@@ -701,7 +756,7 @@ final class PlaybackViewModel: ObservableObject {
         let recentlyDisplayedIDs = displayedFrame?.layoutAssets.map(\.id) ?? currentAsset.map { [$0.id] } ?? []
         let transitionSeed = UInt64.random(in: UInt64.min...UInt64.max)
         currentIndex = nextIndex
-        if PlaybackAdvancePolicy.shouldShuffleAfterAdvance(
+        if (!settings.layout.supportsPairing || orderedDisplayed.isEmpty), PlaybackAdvancePolicy.shouldShuffleAfterAdvance(
             direction: direction,
             targetIndex: targetIndex,
             currentIndex: currentIndex,
@@ -746,6 +801,7 @@ final class PlaybackViewModel: ObservableObject {
                                                shuffleSeed: Int.random(in: Int.min...Int.max))
                 : QueueBuilder.buildNextCycle(shuffleCycle.orderedIDs.compactMap { byID[$0] }, mode: .albumOrder,
                                                previousIDs: shuffleCycle.lastGroupIDs)
+            deferredIDs.removeAll()
             shuffleCycle.beginNextCycle(nextCycle)
             pending = shuffleCycle.pendingIDs()
         }
@@ -778,7 +834,8 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private var currentPosition: PlaybackHistoryPosition {
-        PlaybackHistoryPosition(queue: queue, currentIndex: currentIndex)
+        PlaybackHistoryPosition(portraitPartnerID: pairsPortraits ? layoutAssets.dropFirst().first?.id : nil,
+                                queue: queue, currentIndex: currentIndex)
     }
 
     private func scheduleLoad(generation: Int, transitionSeed: UInt64, gestureDirection: Int) {
@@ -826,6 +883,12 @@ final class PlaybackViewModel: ObservableObject {
             if settings.queueMode == .shuffle && !replayingHistory {
                 guard let next = queue.firstIndex(where: {
                     !shuffleCycle.displayedIDs.contains($0.id) && !attemptedIDs.contains($0.id)
+                }) else { break }
+                currentIndex = next
+            } else if settings.layout.supportsPairing {
+                deferredIDs.insert(queue[currentIndex].id)
+                guard let next = queue.firstIndex(where: {
+                    !orderedDisplayed.contains($0.id) && !attemptedIDs.contains($0.id)
                 }) else { break }
                 currentIndex = next
             } else {
@@ -913,6 +976,10 @@ final class PlaybackViewModel: ObservableObject {
                         let known = PairLayoutResolver.orientation(for: self.imageSize(for: asset))
                         guard known == .unknown || known == PairLayoutResolver.orientation(for: preview.canvasDisplaySize) else { return }
                     }
+                    // A wide preview alone cannot distinguish a thumbnail
+                    // crop from a real landscape in the portrait-pair path.
+                    if self.pairsPortraits && asset.kind != .video &&
+                        PairLayoutResolver.orientation(for: preview.canvasDisplaySize) != .portrait { return }
                     self.rememberImageSize(preview, for: asset)
                     // Publish pairs/collages atomically. A primary-only preview
                     // otherwise renders as a zoomed single before its companion.
@@ -941,10 +1008,35 @@ final class PlaybackViewModel: ObservableObject {
             // publication; provider dimensions can be missing or stale.
             var loadedImages = [image]
             var loadedAssets = [asset]
-            let companions = companionCandidates()
+            var companions = companionCandidates()
+            let horizontal = pairsPortraits
+            // Continue a bounded search where it stopped, so an unavailable
+            // prefix cannot starve a later partner on every repair attempt.
+            if horizontal, let resume = resumeCompanionSearch, resume.primary == asset.id,
+               let index = companions.firstIndex(where: { $0.id == resume.candidate }) {
+                companions = Array(companions[index...]) + companions[..<index]
+            }
+            resumeCompanionSearch = nil
             var missingCompanion = false
+            // Bound serial work on a cloud-heavy album. An in-flight image
+            // keeps its normal request timeout. Further attempts can resume
+            // during recovery without holding the visible slide indefinitely.
+            let deadline = ContinuousClock.now + .seconds(4)
             for companion in companions {
                 guard !Task.isCancelled, loadGeneration == generation else { return false }
+                if horizontal && ContinuousClock.now >= deadline {
+                    resumeCompanionSearch = (asset.id, companion.id)
+                    missingCompanion = true
+                    break
+                }
+                if horizontal, !replayingHistory, PairLayoutResolver.orientation(for: imageSize(for: companion)) == .landscape,
+                   let localAspectProbe {
+                    let size = await localAspectProbe(companion)
+                    guard !Task.isCancelled, loadGeneration == generation else { return false }
+                    guard let size, size.width > 0, size.height > 0 else { continue }
+                    decodedImageSizes[companion.id] = size
+                    guard PairLayoutResolver.orientation(for: size) == .portrait else { continue }
+                }
                 let companionImage: UIImage?
                 if let retainedFrame,
                    let index = retainedFrame.layoutAssets.firstIndex(where: { $0.id == companion.id }),
@@ -962,17 +1054,31 @@ final class PlaybackViewModel: ObservableObject {
                 if let companionImage {
                     guard !Task.isCancelled, loadGeneration == generation else { return false }
                     rememberImageSize(companionImage, for: companion)
+                    if horizontal && PairLayoutResolver.orientation(for: imageSize(for: companion)) != .portrait {
+                        // An edit can invalidate the catalog dimensions. Leave
+                        // this landscape pending for its own turn.
+                        continue
+                    }
                     loadedImages.append(companionImage)
                     loadedAssets.append(companion)
+                    if horizontal {
+                        missingCompanion = false
+                        break
+                    }
                 } else {
+                    guard !Task.isCancelled, loadGeneration == generation else { return false }
+                    if horizontal && replayingHistory && !pendingLayoutRefresh { return false }
+                    if horizontal { deferredIDs.insert(companion.id) }
                     missingCompanion = true
                 }
             }
             guard !Task.isCancelled, loadGeneration == generation else { return false }
-            let selectedIDs = Set(currentGroupIndices.map { queue[$0].id })
-            let selected = zip(loadedAssets, loadedImages).filter { selectedIDs.contains($0.0.id) }
-            loadedAssets = selected.map(\.0)
-            loadedImages = selected.map(\.1)
+            if !horizontal {
+                let selectedIDs = Set(currentGroupIndices.map { queue[$0].id })
+                let selected = zip(loadedAssets, loadedImages).filter { selectedIDs.contains($0.0.id) }
+                loadedAssets = selected.map(\.0)
+                loadedImages = selected.map(\.1)
+            }
             needsCompanionRepair = missingCompanion
             commitDisplayedFrame(
                 asset: asset,
@@ -1046,11 +1152,20 @@ final class PlaybackViewModel: ObservableObject {
                 else { navigationHistory.append(currentPosition) }
             }
         }
+        if pairsPortraits {
+            navigationHistory.updatePortraitPartner(assets.dropFirst().first?.id)
+        }
         if !replayingHistory, pendingNavigationDirection != nil { unpublishedRetryPosition = nil }
         pendingNavigationDirection = nil
-        if settings.queueMode == .shuffle && !replayingHistory {
-            shuffleCycle.recordDisplayed(assets.map(\.id))
-            cycleStore?.save(shuffleCycle)
+        if !replayingHistory {
+            let ids = assets.map(\.id)
+            deferredIDs.subtract(ids)
+            if settings.queueMode == .shuffle {
+                shuffleCycle.recordDisplayed(ids)
+                cycleStore?.save(shuffleCycle)
+            } else {
+                orderedDisplayed.formUnion(ids)
+            }
         }
         pendingLayoutRefresh = false
         pendingFrameReload = false
@@ -1084,20 +1199,67 @@ final class PlaybackViewModel: ObservableObject {
         if size.width > 0 && size.height > 0 { decodedImageSizes[item.id] = size }
     }
 
+    private var pairsPortraits: Bool { settings.layout.pairsPortraits(in: targetCanvasSize) }
+
+    private func expectedOrientation(for item: CanvasMediaItem) -> PairMediaOrientation {
+        pairsPortraits ? PairLayoutResolver.orientation(for: imageSize(for: item)) : .unknown
+    }
+
+    private var cycleDisplayed: Set<String> {
+        settings.queueMode == .shuffle ? shuffleCycle.displayedIDs : orderedDisplayed
+    }
+
+    /// Lazily fill the open half in stable cycle order. Only publication
+    /// consumes a candidate. Each possible partner is tried once per pass,
+    /// and failed candidates remain eligible for recovery or their own turn.
+    private func portraitCandidates() -> [CanvasMediaItem] {
+        guard queue.indices.contains(currentIndex) else { return [] }
+        let primary = queue[currentIndex]
+        guard primary.kind != .video, PairLayoutResolver.orientation(for: imageSize(for: primary)) == .portrait else { return [] }
+        if pendingNavigationDirection == nil, let position = navigationHistory.current,
+           position.queue[position.currentIndex].id == primary.id {
+            if let id = position.portraitPartnerID, let partner = availableItems[id] {
+                return [partner]
+            }
+            if replayingHistory { return [] }
+        }
+        if settings.queueMode == .shuffle, navigationHistory.current == nil,
+           shuffleCycle.pendingIDs().isEmpty, shuffleCycle.lastGroupIDs.first == primary.id {
+            return shuffleCycle.lastGroupIDs.dropFirst().prefix(1).compactMap { availableItems[$0] }
+        }
+        let seen = cycleDisplayed
+        // Extending Back selects the last planned group. Its partner can
+        // only follow its start, even when an earlier pair is still unseen.
+        let extendingBack = pendingNavigationDirection == -1
+        let wrappingBack = extendingBack && seen.contains(primary.id)
+        let start = extendingBack ? currentIndex + 1 : 0
+        var candidates: [CanvasMediaItem] = []
+        var unverified: [CanvasMediaItem] = []
+        for candidate in queue.dropFirst(start) where candidate.id != primary.id
+            && candidate.kind != .video && (wrappingBack || !seen.contains(candidate.id)) {
+            if PairLayoutResolver.orientation(for: imageSize(for: candidate)) != .landscape {
+                candidates.append(candidate)
+            } else if localAspectProbe != nil && decodedImageSizes[candidate.id] == nil {
+                unverified.append(candidate)
+            }
+        }
+        return candidates + unverified
+    }
+
     private func companionCandidates() -> [CanvasMediaItem] {
+        if pairsPortraits { return portraitCandidates() }
         guard queue.indices.contains(currentIndex), PlaybackMediaSurfacePolicy.allowsCompanions(for: queue[currentIndex].kind) else { return [] }
         if settings.layout.supportsPairing {
             let next = currentIndex + 1
             guard queue.indices.contains(next), PlaybackMediaSurfacePolicy.allowsCompanions(for: queue[next].kind) else { return [] }
             let primarySize = imageSize(for: queue[currentIndex])
-            // Probe only the immediate neighbor, never skip an intervening
-            // landscape/video. Its decoded orientation may correct metadata.
+            // Vertical pairing retains its adjacent landscape rule.
             let possiblePair = PairLayoutResolver.selection(imageSizes: [primarySize, primarySize],
                 canvasSize: targetCanvasSize, requestedLayout: settings.layout)
             guard possiblePair.indices.count == 2 else { return [] }
             let nextOrientation = PairLayoutResolver.orientation(for: imageSize(for: queue[next]))
             guard nextOrientation == .unknown || nextOrientation == PairLayoutResolver.targetOrientation(canvasSize: targetCanvasSize) else { return [] }
-            if settings.queueMode == .shuffle && !replayingHistory && shuffleCycle.displayedIDs.contains(queue[next].id)
+            if !replayingHistory && cycleDisplayed.contains(queue[next].id)
                 && !(displayedFrame?.asset.id == queue[currentIndex].id && layoutAssets.contains { $0.id == queue[next].id }) { return [] }
             return [queue[next]]
         }
@@ -1124,6 +1286,12 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private var currentGroupIndices: [Int] {
+        guard queue.indices.contains(currentIndex) else { return [] }
+        if pairsPortraits {
+            guard let partner = portraitCandidates().first,
+                  let index = queue.firstIndex(where: { $0.id == partner.id }) else { return [currentIndex] }
+            return [currentIndex, index]
+        }
         let imageSizes = queue.map { imageSize(for: $0) }
         let singleMediaIndices = Set(queue.indices.filter { PlaybackMediaSurfacePolicy.usesSingleTile(for: queue[$0].kind) })
         let targetSize = canvasSize.width > 0 && canvasSize.height > 0
@@ -1136,10 +1304,10 @@ final class PlaybackViewModel: ObservableObject {
             canvasSize: targetSize,
             singleMediaIndices: singleMediaIndices
         )
-        guard settings.queueMode == .shuffle && !replayingHistory else { return group.indices }
+        guard (settings.queueMode == .shuffle || settings.layout.supportsPairing) && !replayingHistory else { return group.indices }
         let retainedIDs = Set(displayedFrame?.layoutAssets.map(\.id) ?? [])
         return group.indices.filter { index in
-            index == currentIndex || !shuffleCycle.displayedIDs.contains(queue[index].id)
+            index == currentIndex || !cycleDisplayed.contains(queue[index].id)
                 || (displayedFrame?.asset.id == queue[currentIndex].id && retainedIDs.contains(queue[index].id))
         }
     }

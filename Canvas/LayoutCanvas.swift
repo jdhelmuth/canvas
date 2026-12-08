@@ -105,7 +105,9 @@ struct LayoutCanvas: View {
             ZStack {
                 MediaBackdropView(
                     images: images,
-                    mode: MediaBackdropResolver.mode(imageCount: images.count, blurredBackground: blurredBackground),
+                    mode: resolvedSelection(in: proxy.size).style == .pairHorizontal && images.count == 1
+                        ? .neutral
+                        : MediaBackdropResolver.mode(imageCount: images.count, blurredBackground: blurredBackground),
                     // The legacy backgroundHex value is retained for
                     // migration compatibility, but the slideshow must not
                     // reveal a fixed blue/background treatment.
@@ -149,17 +151,11 @@ struct LayoutCanvas: View {
             spacing: spacing
         )
         ZStack(alignment: .topLeading) {
-            ForEach(Array(placements.enumerated()), id: \.element.index) { tilePosition, element in
-                let placement = element
-                let horizontalAlignment = MediaTileAlignmentPolicy.horizontalAlignment(
-                    tilePosition: tilePosition,
-                    layout: selection.style
-                )
+            ForEach(placements, id: \.index) { placement in
                 imageView(
                     at: placement.index,
                     selectedLayout: selection.style,
-                    viewportSize: placement.frame.size,
-                    horizontalAlignment: horizontalAlignment
+                    viewportSize: placement.frame.size
                 )
                     .frame(width: placement.frame.width, height: placement.frame.height)
                     .offset(x: placement.frame.minX, y: placement.frame.minY)
@@ -176,8 +172,7 @@ struct LayoutCanvas: View {
     private func imageView(
         at index: Int,
         selectedLayout: LayoutStyle,
-        viewportSize: CGSize,
-        horizontalAlignment: MediaFramingGeometry.HorizontalAlignment
+        viewportSize: CGSize
     ) -> some View {
         if images.indices.contains(index) {
             let image = images[index]
@@ -185,21 +180,12 @@ struct LayoutCanvas: View {
                 imageSize: image.canvasDisplaySize,
                 viewportSize: viewportSize,
                 preferredMode: framingMode,
-                requestedLayout: style,
-                selectedLayout: selectedLayout,
-                horizontalAlignment: horizontalAlignment
+                selectedLayout: selectedLayout
             )
-            // Render the image at the exact geometry computed above. The plan
-            // already preserves the source aspect ratio, so applying another
-            // aspect-ratio modifier here is both redundant and dangerous:
-            // SwiftUI can fit the bitmap back into the tile viewport, which
-            // recreates the leading gutter even when the plan says Fill.
-            // The explicit top-leading stack makes the bitmap's origin and
-            // crop deterministic for every source aspect ratio.
+            // The plan already preserves the oriented source aspect.
             ZStack(alignment: .topLeading) {
                 Image(uiImage: images[index])
                     .resizable()
-                    .scaledToFill()
                     .frame(
                         width: plan.renderedFrame.width,
                         height: plan.renderedFrame.height
@@ -406,13 +392,8 @@ enum PairLayoutResolver {
         canvasSize.height > canvasSize.width ? .landscape : .portrait
     }
 
-    /// Keeps the current item as the first tile. A companion is only chosen
-    /// when it has the same orientation as the current item and that
-    /// orientation is the one appropriate for the device. A lone
-    /// incompatible item is rendered aspect-fit instead of being stretched or
-    /// cropped into a misleading pair. Explicit pair styles are still
-    /// orientation-aware: a horizontal iPad may pair portraits, while a
-    /// portrait iPad may pair landscapes vertically.
+    /// Resolve geometry for an already selected slide. Queue membership
+    /// and history are decided before images reach this renderer.
     static func selection(
         imageSizes: [CGSize],
         canvasSize: CGSize,
@@ -432,11 +413,9 @@ enum PairLayoutResolver {
             return PairLayoutSelection(style: .fitBlurred, indices: [0])
         }
 
-        // Pair only the next queue item. Searching past an incompatible item
-        // would make that intervening single photo disappear when playback
-        // advances by displayed groups.
         guard imageSizes.indices.contains(1), orientation(for: imageSizes[1]) == target else {
-            return PairLayoutSelection(style: .single, indices: [0])
+            // Keep the same left tile when no partner is available.
+            return PairLayoutSelection(style: canvasSize.width > canvasSize.height ? .pairHorizontal : .single, indices: [0])
         }
         return PairLayoutSelection(style: expectedStyle, indices: [0, 1])
     }
