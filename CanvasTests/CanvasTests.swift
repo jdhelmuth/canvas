@@ -345,29 +345,15 @@ final class CanvasTests: XCTestCase {
         }
     }
 
-    func testGestureDirectionIsResolvedOnceWithoutChangingTimedCrossfade() {
-        XCTAssertEqual(
-            TransitionEngine.resolvedStyle(
-                preferred: .crossfade,
-                random: false,
-                excluded: [],
-                reduceMotion: false,
-                seed: 1,
-                gestureDirection: 1
-            ),
-            .slideLeft
-        )
-        XCTAssertEqual(
-            TransitionEngine.resolvedStyle(
-                preferred: .crossfade,
-                random: false,
-                excluded: [],
-                reduceMotion: false,
-                seed: 1,
-                gestureDirection: 0
-            ),
-            .crossfade
-        )
+    func testExplicitCrossfadeAppliesToBothSwipesAndTimer() {
+        for direction in [-1, 0, 1] {
+            XCTAssertEqual(TransitionEngine.resolvedStyle(preferred: .crossfade, random: false,
+                excluded: [], reduceMotion: false, seed: 1, gestureDirection: direction), .crossfade)
+        }
+        for (direction, expected) in [(1, TransitionStyle.slideLeft), (-1, .slideRight)] {
+            XCTAssertEqual(TransitionEngine.resolvedStyle(preferred: .pageSwipe, random: false,
+                excluded: [], reduceMotion: false, seed: 1, gestureDirection: direction), expected)
+        }
         XCTAssertEqual(
             TransitionEngine.resolvedStyle(
                 preferred: .pageSwipe,
@@ -1824,6 +1810,28 @@ final class CanvasTests: XCTestCase {
 
         XCTAssertEqual(upright.canvasDisplaySize, CGSize(width: 400, height: 200))
         XCTAssertEqual(rotated.canvasDisplaySize, CGSize(width: 200, height: 400))
+    }
+
+    func testSoloFramingUsesCurrentOrientedRenditionAndPreservesExplicitFill() throws {
+        let wide = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 240)).image { _ in }
+        let raw = try XCTUnwrap(wide.cgImage)
+        let edited = UIImage(cgImage: try XCTUnwrap(raw.cropping(to: CGRect(x: 0, y: 0, width: 100, height: 200))))
+        func mode(_ image: UIImage, layout: LayoutStyle = .automatic,
+                  canvas: CGSize = CGSize(width: 1366, height: 1024)) -> MediaFramingMode {
+            let selected = LayoutCanvasSelectionResolver.selection(style: layout,
+                imageSizes: [image.canvasDisplaySize], canvasSize: canvas)
+            return MediaFramingGeometry.plan(imageSize: image.canvasDisplaySize, viewportSize: canvas,
+                preferredMode: .fillZoom, requestedLayout: layout, selectedLayout: selected.style).mode
+        }
+        for orientation in [UIImage.Orientation.left, .right, .leftMirrored, .rightMirrored] {
+            let rotated = UIImage(cgImage: raw, scale: 2, orientation: orientation)
+            XCTAssertEqual(mode(rotated), .fitWithBorder)
+            XCTAssertEqual(mode(rotated, layout: .portraitPair), .fitWithBorder)
+            XCTAssertEqual(mode(rotated, layout: .single), .fillZoom)
+            XCTAssertEqual(mode(rotated, canvas: CGSize(width: 768, height: 1024)), .fillZoom)
+        }
+        XCTAssertEqual(mode(edited), .fitWithBorder)
+        XCTAssertEqual(mode(wide), .fillZoom)
     }
 
     func testHomeAlbumAreaIncludesSafeEdgeExtension() {

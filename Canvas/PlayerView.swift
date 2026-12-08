@@ -20,11 +20,16 @@ struct PlayerView: View {
     @State private var confirmClearPlaybackLog = false
     @State private var playbackInventory: PlaybackAuditInventory?
     @State private var lastSwipeTime = Date.distantPast
-    @State private var presentedFrame: PlaybackViewModel.DisplayedFrame?
-    @State private var outgoingFrame: PlaybackViewModel.DisplayedFrame?
+    // A presentation survives preview upgrades and the move from foreground
+    // to background. A second visit to the same asset gets a fresh identity.
+    private struct Surface: Identifiable {
+        let id = UUID()
+        var frame: PlaybackViewModel.DisplayedFrame
+    }
+    @State private var surfaces: [Surface] = []
+    private var presentedFrame: PlaybackViewModel.DisplayedFrame? { surfaces.last?.frame }
     @State private var activeTransitionStyle: TransitionStyle = .cut
     @State private var transitionProgress: CGFloat = 1
-    @State private var transitionCompletionTask: Task<Void, Never>?
 
     @State private var layoutDraft: OverlayLayouts?
     @State private var selectedOverlay: OverlayBlock = .clock
@@ -74,7 +79,7 @@ struct PlayerView: View {
     }
 
     private var settledAuditFrameID: UUID? {
-        guard playbackAudit.enabled, outgoingFrame == nil, playbackGateAllows,
+        guard playbackAudit.enabled, surfaces.count == 1, playbackGateAllows,
               !showDetails, !isWeatherFramePreview else { return nil }
         return presentedFrame?.id
     }
@@ -191,7 +196,7 @@ struct PlayerView: View {
                 scheduleMonitor.stop()
                 store.audio.setPlaybackAllowed(false)
                 hideTask?.cancel()
-                transitionCompletionTask?.cancel()
+                finishFrameTransition()
                 nightDimmingMonitor.stop()
                 UIDevice.current.endGeneratingDeviceOrientationNotifications()
                 store.power.endPlayback(); store.audio.stop(); store.weather.clear()
@@ -364,17 +369,18 @@ struct PlayerView: View {
     private var media: some View {
         GeometryReader { proxy in
             ZStack {
-                if let outgoingFrame {
-                    frameLayer(outgoingFrame, role: .outgoing, in: proxy.size)
+                ForEach(surfaces) { surface in
+                    frameLayer(surface.frame, role: surface.id == surfaces.last?.id ? .incoming : .outgoing, in: proxy.size)
+                        .onAppear { animateMountedSurface(surface.id) }
                 }
-                if let presentedFrame {
-                    frameLayer(presentedFrame, role: .incoming, in: proxy.size)
-                } else if let message = playbackStatusMessage {
-                    VStack(spacing: 12) { Image(systemName: "icloud.slash").font(.largeTitle); Text(message).foregroundStyle(.white.opacity(0.8)) }
-                        .padding(28).multilineTextAlignment(.center).transition(.opacity)
-                        .accessibilityIdentifier("playback-status")
-                } else {
-                    ProgressView().tint(.white)
+                if surfaces.isEmpty {
+                    if let message = playbackStatusMessage {
+                        VStack(spacing: 12) { Image(systemName: "icloud.slash").font(.largeTitle); Text(message).foregroundStyle(.white.opacity(0.8)) }
+                            .padding(28).multilineTextAlignment(.center).transition(.opacity)
+                            .accessibilityIdentifier("playback-status")
+                    } else {
+                        ProgressView().tint(.white)
+                    }
                 }
                 legacyOverlayIfNeeded(in: proxy.size)
 #if DEBUG
@@ -402,10 +408,7 @@ struct PlayerView: View {
         .ignoresSafeArea()
     }
 
-    /// Video and Live Photo surfaces are UIKit-backed and therefore cannot
-    /// share LayoutCanvas's background layer. Give them the same contextual
-    /// backdrop so fit gaps or a not-yet-ready surface never reveal a fixed
-    /// blue placeholder.
+    /// Give UIKit video surfaces the same contextual backdrop as stills.
     private func playbackBackdrop(for frame: PlaybackViewModel.DisplayedFrame) -> some View {
         let images = frame.layoutImages.isEmpty ? [frame.image] : frame.layoutImages
         return MediaBackdropView(
@@ -450,15 +453,7 @@ struct PlayerView: View {
         .compositingGroup()
         .modifier(CanvasTransitionModifier(state: visualState))
         .clipped()
-        .transition(activeTransitionStyle == .crossfade ? .identity : .opacity)
-        .transaction { transaction in
-            if role == .outgoing && activeTransitionStyle == .crossfade {
-                // This layer is the already-visible backing frame, not a new
-                // image to fade in when SwiftUI inserts the outgoing branch.
-                transaction.animation = nil
-                transaction.disablesAnimations = true
-            }
-        }
+        .transition(.identity)
     }
 
     @ViewBuilder
@@ -469,6 +464,13 @@ struct PlayerView: View {
         gestureScale: CGFloat
     ) -> some View {
         let item = frame.asset
+        // Live surfaces always render a single tile. Resolve their framing
+        // against the requested layout before reducing it to .single.
+        let preferred = frame.preservesIncompletePair ? MediaFramingMode.fitWithBorder : store.settings.effectiveFramingMode
+        let framing = item.kind == .livePhoto
+            ? MediaFramingGeometry.resolvedMode(imageSize: frame.image.canvasDisplaySize, viewportSize: size,
+                preferred: preferred, requestedLayout: store.settings.layout, selectedLayout: .single)
+            : preferred
         if item.kind == .video, let asset = item.appleAsset {
             ZStack {
                 playbackBackdrop(for: frame)
@@ -495,13 +497,17 @@ struct PlayerView: View {
             }
         } else if item.kind == .livePhoto, store.settings.filters.animateLivePhotos, let asset = item.appleAsset {
             ZStack {
-                playbackBackdrop(for: frame)
+                // Motion loads independently. The decoded still remains a
+                // complete surface on slow, failed or cancelled Live requests.
+                LayoutCanvas(images: [frame.image], style: .single, fit: framing.preservesEntireImage,
+                    background: MediaBackdropView.neutralFallback, blurredBackground: store.settings.blurBackground,
+                    spacing: 0, cornerRadius: 0, framingMode: framing)
                 LivePhotoAssetView(
                     asset: asset,
                     isPlaying: playsLivePhoto,
                     loop: store.settings.loopLivePhotos,
                     muted: store.settings.videoMuted,
-                    framingMode: store.settings.effectiveFramingMode
+                    framingMode: framing
                 )
                 .id(asset.localIdentifier)
                 .frame(width: size.width, height: size.height)
@@ -515,7 +521,7 @@ struct PlayerView: View {
                 LayoutCanvas(
                     images: frame.layoutImages,
                     style: stillLayout,
-                    fit: frame.preservesIncompletePair || store.settings.effectiveFramingMode.preservesEntireImage,
+                    fit: framing.preservesEntireImage,
                     background: MediaBackdropView.neutralFallback,
                     blurredBackground: store.settings.blurBackground,
                     spacing: CGFloat(store.settings.spacing),
@@ -523,7 +529,7 @@ struct PlayerView: View {
                     captureDates: frame.layoutAssets.map(\.creationDate),
                     showCaptureDates: false,
                     captureDateStyle: store.settings.overlays.captureDateStyle ?? .darkBadgeLightText,
-                    framingMode: frame.preservesIncompletePair ? .fitWithBorder : store.settings.effectiveFramingMode,
+                    framingMode: framing,
                     overlaySettings: store.settings.overlays
                 )
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -567,50 +573,31 @@ struct PlayerView: View {
     private func present(_ frame: PlaybackViewModel.DisplayedFrame?) {
         guard frame?.id != presentedFrame?.id else { return }
 
-        if let frame, let current = presentedFrame,
-           frame.isLayoutRefresh, current.asset.id == frame.asset.id,
-           current.layoutAssets.map(\.id) == frame.layoutAssets.map(\.id),
-           outgoingFrame != nil, activeTransitionStyle == .crossfade {
-            // A sharper decode of this same slide is not a new transition.
-            // Keep the backing frame and completion clock while upgrading its
-            // pixels; removing that backing midway can expose a dark canvas.
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { presentedFrame = frame }
-            return
-        }
-        transitionCompletionTask?.cancel()
-
         guard let frame else {
             finishFrameTransition()
-            presentedFrame = nil
+            surfaces.removeAll()
             return
         }
-        guard let current = presentedFrame else {
-            presentedFrame = frame
-            outgoingFrame = nil
-            activeTransitionStyle = .cut
-            transitionProgress = 1
+        guard let current = surfaces.last else {
+            surfaces = [Surface(frame: frame)]
             return
         }
-
-        if frame.isLayoutRefresh && current.asset.id == frame.asset.id {
-            // Regroup the same photo in place. Rotation is not a new slide
-            // and must not replay a random transition or keep an old tile.
-            finishFrameTransition()
+        if frame.isLayoutRefresh && current.frame.asset.id == frame.asset.id {
+            // Keep both the mounted view and any in-flight fade on HQ delivery.
+            // A regroup after rotation can settle immediately.
+            if current.frame.layoutAssets.map(\.id) != frame.layoutAssets.map(\.id) {
+                finishFrameTransition()
+            }
             var transaction = Transaction()
             transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                activeTransitionStyle = .cut
-                presentedFrame = frame
-            }
+            withTransaction(transaction) { surfaces[surfaces.count - 1].frame = frame }
             return
         }
 
         // Resolve the complete transition once and keep it stable until the
         // compositor's completion boundary. Random settings, reduce motion,
         // or another view update cannot mutate an animation in flight.
-        activeTransitionStyle = TransitionEngine.resolvedStyle(
+        let style = TransitionEngine.resolvedStyle(
             preferred: store.settings.transition,
             random: store.settings.randomTransitions,
             excluded: store.settings.excludedTransitions,
@@ -618,37 +605,35 @@ struct PlayerView: View {
             seed: frame.transitionSeed,
             gestureDirection: frame.gestureDirection
         )
-        outgoingFrame = current
-        presentedFrame = frame
-        transitionProgress = 0
-
-        let duration = activeTransitionStyle == .cut
-            ? 0
-            : PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
-        guard duration > 0 else {
-            finishFrameTransition()
-            return
+        // During overlapping fades the previous foreground may still be
+        // translucent. Keep its opaque backing until that fade completes.
+        if style != .crossfade || activeTransitionStyle != .crossfade {
+            surfaces = style == .cut ? [] : [current]
         }
+        activeTransitionStyle = style
+        transitionProgress = style == .cut ? 1 : 0
+        surfaces.append(Surface(frame: frame))
+    }
 
-        let assetID = frame.asset.id
-        withAnimation(.easeInOut(duration: duration)) {
+    private func animateMountedSurface(_ id: UUID) {
+        guard surfaces.last?.id == id, transitionProgress == 0 else { return }
+        let duration = PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
+        withAnimation(.easeInOut(duration: duration), completionCriteria: .removed) {
             transitionProgress = 1
-        }
-        transitionCompletionTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(duration + 0.1))
-            guard !Task.isCancelled, presentedFrame?.asset.id == assetID else { return }
-            finishFrameTransition()
+        } completion: {
+            // Only retire surfaces behind this completed visit. A newer swipe
+            // (even back to the same asset) must keep its own animation.
+            guard let index = surfaces.firstIndex(where: { $0.id == id }), index > 0 else { return }
+            surfaces.removeFirst(index)
         }
     }
 
     private func finishFrameTransition() {
-        transitionCompletionTask?.cancel()
-        transitionCompletionTask = nil
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             transitionProgress = 1
-            outgoingFrame = nil
+            surfaces = Array(surfaces.suffix(1))
         }
     }
 

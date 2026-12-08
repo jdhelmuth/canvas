@@ -191,6 +191,12 @@ final class AppStore: ObservableObject {
                 $0.transition = .crossfade; $0.randomTransitions = false
                 $0.queueMode = .albumOrder; $0.layout = .single
                 $0.framingMode = .fillZoom; $0.blurBackground = false
+                if SimulatorCrossfadeMedia.mixedAspects {
+                    $0.layout = .automatic
+                    $0.filters.animateLivePhotos = false
+                    $0.livePhotoDuration = $0.photoDuration
+                    $0.transitionDuration = ProcessInfo.processInfo.arguments.contains("--canvas-ui-slow-fade") ? 2 : 1
+                }
                 $0.schedules = []; $0.lockControls = false
             }
         }

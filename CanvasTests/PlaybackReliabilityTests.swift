@@ -1455,6 +1455,56 @@ final class InitialPortraitPairingTests: XCTestCase {
         XCTFail("Playback did not settle")
     }
 
+    func testConflictingDegradedThumbnailHoldsVisibleSlideUntilCurrentRendition() async {
+        let items = [item("wide", width: 200, height: 100), item("portrait")]
+        let wide = image(CGSize(width: 200, height: 100)), portrait = image()
+        let thumbnail = image(CGSize(width: 60, height: 60))
+        var finish: CheckedContinuation<UIImage?, Never>?
+        var published: [UIImage] = []
+        let model = PlaybackViewModel(settings: settings, mediaItems: { _ in items },
+            previewImageLoader: { item, _, preview in
+                if item.id == "wide" { return wide }
+                preview(thumbnail)
+                return await withCheckedContinuation { finish = $0 }
+            })
+        let subscription = model.$displayedFrame.compactMap { $0?.image }.sink { published.append($0) }
+        defer { subscription.cancel(); model.stop() }
+        model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+        await model.reload()
+        XCTAssertTrue(model.next())
+        await settle { finish != nil }
+        XCTAssertTrue(model.currentImage === wide)
+        finish?.resume(returning: portrait)
+        await settle { model.currentImage === portrait }
+        XCTAssertFalse(published.contains { $0 === thumbnail })
+    }
+
+    func testLateWidePreviewCannotReclassifyFinalPortraitWhileCompanionLoads() async {
+        let items = [item("wide", width: 200, height: 100), item("a", width: 200, height: 100), item("b")]
+        let wide = image(CGSize(width: 200, height: 100)), portrait = image()
+        var late: ((UIImage) -> Void)?
+        var companion: CheckedContinuation<UIImage?, Never>?
+        let model = PlaybackViewModel(settings: settings, mediaItems: { _ in items },
+            imageLoader: { _, _ in await withCheckedContinuation { companion = $0 } },
+            previewImageLoader: { item, _, preview in
+                if item.id == "wide" { return wide }
+                late = preview
+                return portrait
+            })
+        defer { model.stop() }
+        model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+        await model.reload()
+        XCTAssertTrue(model.navigateByDisplayedGroup(direction: 1, gestureDirection: 1))
+        await settle { companion != nil }
+        late?(wide)
+        await Task.yield()
+        XCTAssertEqual(model.currentAsset?.id, "wide")
+        companion?.resume(returning: portrait)
+        await settle { model.currentAsset?.id == "a" }
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"])
+        XCTAssertTrue(model.currentImage === portrait)
+    }
+
     func testFirstPublishedFrameIncludesPairEvenWhenPrimaryPreviewArrivesEarly() async {
         let items = [item("portrait-a"), item("portrait-b"), item("landscape", width: 200, height: 100)]
         let portrait = image()
@@ -1778,6 +1828,54 @@ final class StableNavigationTests: XCTestCase {
             await step(model, 1)
             XCTAssertEqual(model.currentAsset?.id, expected, "Forward must replay the same route, including prior cycle boundaries")
         }
+    }
+
+    func testCachedPortraitAndLandscapeSurviveRapidReversalAndLateDeliveries() async {
+        let assets = items(2)
+        let loader = AssetImageLoader()
+        let images = [CGSize(width: 80, height: 120), CGSize(width: 160, height: 100)].map { size in
+            UIGraphicsImageRenderer(size: size).image { context in
+                UIColor.cyan.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+        var requests = 0
+        var delayPortrait = false
+        var stale: ((UIImage) -> Void)?
+        var pending: CheckedContinuation<UIImage?, Never>?
+        var settings = configuration()
+        settings.layout = .automatic
+        let model = PlaybackViewModel(settings: settings, mediaItems: { _ in assets },
+            previewImageLoader: { item, _, preview in
+                if delayPortrait && item.id == assets[0].id {
+                    stale = preview
+                    return await withCheckedContinuation { pending = $0 }
+                }
+                return await loader.image(forKey: item.id as NSString) {
+                    requests += 1
+                    return PhotoImageResult(image: images[item.id == assets[0].id ? 0 : 1], isDegraded: false)
+                }
+            }, cycleStore: seededStore(assets))
+        defer { pending?.resume(returning: nil); model.stop() }
+        model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+        await model.reload()
+        await step(model, 1)
+        delayPortrait = true
+        XCTAssertTrue(model.navigateByDisplayedGroup(direction: -1, gestureDirection: -1))
+        await wait { pending != nil }
+        XCTAssertTrue(model.currentImage === images[1])
+        await step(model, 1)
+        stale?(images[0])
+        pending?.resume(returning: images[0])
+        pending = nil
+        await Task.yield()
+        XCTAssertTrue(model.currentImage === images[1])
+        delayPortrait = false
+        await step(model, -1)
+        XCTAssertTrue(model.currentImage === images[0])
+        await step(model, 1)
+        XCTAssertTrue(model.currentImage === images[1])
+        XCTAssertEqual(requests, 2)
     }
 
     func testRapidHistoricalBackForwardAndLateLoadCannotChangeDestination() async {

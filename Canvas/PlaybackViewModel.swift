@@ -80,6 +80,7 @@ final class PlaybackViewModel: ObservableObject {
     private var playbackAllowed = true
     private var canvasSize: CGSize = .zero
     private var loadGeneration = 0
+    private var activePreviewRequest: UUID?
     private var timerToken: UInt64 = 0
     private var reloadInFlight = false
     private var pendingReload = false
@@ -178,6 +179,9 @@ final class PlaybackViewModel: ObservableObject {
         }
 #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
+            if SimulatorCrossfadeMedia.mixedAspects {
+                mediaItems = { _ in SimulatorCrossfadeMedia.items }
+            }
             previewImageLoader = { item, _, onPreview in
                 await SimulatorCrossfadeMedia.shared.image(for: item.id, preview: onPreview)
             }
@@ -884,9 +888,14 @@ final class PlaybackViewModel: ObservableObject {
         if let retainedFrame {
             image = retainedFrame.image
         } else if let previewImageLoader {
+            // A preview can be queued on the main actor after the final
+            // rendition arrives, while a companion is still loading. The
+            // navigation generation alone cannot distinguish those callbacks.
+            let request = UUID()
+            activePreviewRequest = request
             image = await previewImageLoader(asset, CGSize(width: 1800, height: 1800)) { [weak self] preview in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.activePreviewRequest == request else { return }
                     let currentID = self.queue.indices.contains(self.currentIndex) ? self.queue[self.currentIndex].id : ""
                     guard !PhotoImageProgressPolicy.shouldIgnoreStale(
                         expectedID: expectedID,
@@ -896,6 +905,14 @@ final class PlaybackViewModel: ObservableObject {
                     ) else { return }
                     guard self.sessionActive else { return }
                     guard self.displayedFrame?.asset.id != expectedID || self.displayedImageIsPreview else { return }
+                    // A transient thumbnail can disagree with the catalog or
+                    // a previous decode. Keep the visible slide until the
+                    // current rendition resolves that ambiguity. The final
+                    // image (including an edit) always supplies its own aspect.
+                    if self.displayedFrame != nil {
+                        let known = PairLayoutResolver.orientation(for: self.imageSize(for: asset))
+                        guard known == .unknown || known == PairLayoutResolver.orientation(for: preview.canvasDisplaySize) else { return }
+                    }
                     self.rememberImageSize(preview, for: asset)
                     // Publish pairs/collages atomically. A primary-only preview
                     // otherwise renders as a zoomed single before its companion.
@@ -911,6 +928,7 @@ final class PlaybackViewModel: ObservableObject {
                     )
                 }
             }
+            if activePreviewRequest == request { activePreviewRequest = nil }
         } else if let imageLoader {
             image = await imageLoader(asset, CGSize(width: 1800, height: 1800))
         } else {
@@ -964,7 +982,7 @@ final class PlaybackViewModel: ObservableObject {
                 gestureDirection: gestureDirection,
                 isLayoutRefresh: retainedFrame != nil || displayedFrame?.asset.id == expectedID,
                 isPreview: false,
-                preservesIncompletePair: missingCompanion && loadedAssets.count == 1 && isPairLayout
+                preservesIncompletePair: missingCompanion && loadedAssets.count == 1 && settings.layout.supportsPairing
             )
             if missingCompanion { scheduleCompanionRecovery(generation: generation) }
             else { companionRetryTask?.cancel() }
@@ -1057,10 +1075,6 @@ final class PlaybackViewModel: ObservableObject {
         canvasSize.width > 0 && canvasSize.height > 0 ? canvasSize : UIScreen.main.bounds.size
     }
 
-    private var isPairLayout: Bool {
-        [.automatic, .portraitPair, .pairHorizontal, .pairVertical].contains(settings.layout)
-    }
-
     private func imageSize(for item: CanvasMediaItem) -> CGSize {
         decodedImageSizes[item.id] ?? CGSize(width: item.pixelWidth, height: item.pixelHeight)
     }
@@ -1072,7 +1086,7 @@ final class PlaybackViewModel: ObservableObject {
 
     private func companionCandidates() -> [CanvasMediaItem] {
         guard queue.indices.contains(currentIndex), PlaybackMediaSurfacePolicy.allowsCompanions(for: queue[currentIndex].kind) else { return [] }
-        if isPairLayout {
+        if settings.layout.supportsPairing {
             let next = currentIndex + 1
             guard queue.indices.contains(next), PlaybackMediaSurfacePolicy.allowsCompanions(for: queue[next].kind) else { return [] }
             let primarySize = imageSize(for: queue[currentIndex])

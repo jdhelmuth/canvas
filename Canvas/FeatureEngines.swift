@@ -952,15 +952,21 @@ enum MediaFramingGeometry {
         return max(0, min(1, 1 - visibleFraction))
     }
 
-    /// Resolves framing once, in the tile's final coordinate space. The
-    /// Automatic describes how media is grouped into tiles, not a second
-    /// per-image framing preference. Horizontal portrait pairs have an
-    /// explicit full-bleed invariant: even if the saved global preference is
-    /// Fit with border, each half-screen tile must be covered. Otherwise a
-    /// narrow portrait beside a wider portrait creates the exact false gutter
-    /// this renderer is meant to prevent. `.fitBlurred` is a grouping/backdrop
-    /// fallback for an incompatible solo image; it must not silently override
-    /// the user's foreground framing preference.
+    /// Apply exactly one framing decision to the current, display-oriented
+    /// rendition. A lone portrait in a pairing layout would lose both ends
+    /// if expanded across the entire landscape canvas. Explicit One Photo
+    /// still honors Fill, and horizontal pairs still cover both tiles.
+    static func resolvedMode(imageSize: CGSize, viewportSize: CGSize, preferred: MediaFramingMode,
+                     requestedLayout: LayoutStyle, selectedLayout: LayoutStyle) -> MediaFramingMode {
+        if selectedLayout == .pairHorizontal || selectedLayout == .portraitPair { return .fillZoom }
+        if requestedLayout.supportsPairing, selectedLayout == .single || selectedLayout == .fitBlurred,
+           viewportSize.width > viewportSize.height,
+           PairLayoutResolver.orientation(for: imageSize) == .portrait {
+            return .fitWithBorder
+        }
+        return preferred
+    }
+
     static func plan(
         imageSize: CGSize,
         viewportSize: CGSize,
@@ -970,14 +976,8 @@ enum MediaFramingGeometry {
         horizontalAlignment: HorizontalAlignment = .center
     ) -> Plan {
         let fillCrop = cropFraction(imageSize: imageSize, viewportSize: viewportSize)
-        let mode: MediaFramingMode
-        let isFullBleedPortraitPair = selectedLayout == .pairHorizontal || selectedLayout == .portraitPair
-        if !isFullBleedPortraitPair && preferredMode == .fitWithBorder {
-            mode = .fitWithBorder
-        } else {
-            mode = .fillZoom
-        }
-
+        let mode = resolvedMode(imageSize: imageSize, viewportSize: viewportSize, preferred: preferredMode,
+                                requestedLayout: requestedLayout, selectedLayout: selectedLayout)
         let size = renderedSize(imageSize: imageSize, viewportSize: viewportSize, mode: mode)
         let x: CGFloat
         switch horizontalAlignment {
@@ -1543,10 +1543,8 @@ struct TransitionEngine {
         TransitionStyle.allCases.filter { !excluded.contains($0) }
     }
 
-    /// Gesture navigation has a physical direction that takes precedence over
-    /// the timed-playback style. Resolve that direction once, when the new
-    /// frame is published, so a later view update cannot change a transition
-    /// that is already in flight.
+    /// Honor an explicit Crossfade on swipes too. Other gesture transitions
+    /// retain their physical direction, independent of the timer's random draw.
     static func resolvedStyle(
         preferred: TransitionStyle,
         random: Bool,
@@ -1556,7 +1554,7 @@ struct TransitionEngine {
         gestureDirection: Int
     ) -> TransitionStyle {
         guard gestureDirection == 0 else {
-            if reduceMotion { return .crossfade }
+            if reduceMotion || (!random && preferred == .crossfade) { return .crossfade }
             return gestureDirection > 0 ? .slideLeft : .slideRight
         }
         return choose(

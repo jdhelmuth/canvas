@@ -134,8 +134,13 @@ final class CanvasUITests: XCTestCase {
     }
 
     private func renderedPixel(_ shot: XCUIScreenshot, y: Double) throws -> [Double] {
-        let cg = try XCTUnwrap(shot.image.cgImage)
-        let crop = try XCTUnwrap(cg.cropping(to: CGRect(x: cg.width / 2 - 10, y: Int(Double(cg.height) * y) - 10, width: 20, height: 20)))
+        // Landscape XCTest captures can have portrait backing pixels with
+        // rotation metadata. Sample the displayed coordinates in both cases.
+        let image = shot.image
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 10)).image { _ in
+            image.draw(at: CGPoint(x: 5 - image.size.width / 2, y: 5 - image.size.height * y))
+        }
+        let crop = try XCTUnwrap(sample.cgImage)
         var rgba = [UInt8](repeating: 0, count: 4)
         let context = try XCTUnwrap(CGContext(data: &rgba, width: 1, height: 1, bitsPerComponent: 8,
             bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
@@ -165,6 +170,70 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(markers.contains { $0[0] > 0.12 && $0[0] < 0.88 && $0[1] > 0.12 && $0[1] < 0.88 && $0[2] > 0.94 }, "Actual cyan/magenta pixels must blend, not cut abruptly between photos")
     }
 
+    func testLandscapeSwipeKeepsWholePortraitAndBlendsRenderedFrames() throws {
+        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-slow-fade"])
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let state = app.staticTexts["fixture-player-state"]
+        func expect(_ id: String) {
+            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "asset=\(id);"), object: state)
+            XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 6), .completed)
+        }
+        let window = app.windows.firstMatch
+        let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.62))
+        let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.62))
+        func swipe(_ forward: Bool) {
+            (forward ? right : left).press(forDuration: 0.05, thenDragTo: forward ? left : right)
+        }
+        func portrait(_ id: String) throws -> Bool {
+            expect(id)
+            let shot = XCUIScreen.main.screenshot()
+            let proof = XCTAttachment(screenshot: shot)
+            proof.name = id
+            proof.lifetime = .keepAlways
+            add(proof)
+            let top = try renderedPixel(shot, y: 0.16)
+            let bottom = try renderedPixel(shot, y: 0.84)
+            return top[0] > 0.9 && top[1] > 0.9 && top[2] < 0.15 &&
+                bottom[0] < 0.15 && bottom[1] > 0.9 && bottom[2] < 0.15
+        }
+        let rotated = try portrait("rotated")
+        var samples: [[[Double]]] = []
+        func delayedSwipe(_ forward: Bool, from: String, to: String) throws {
+            app.buttons["Delay media"].tap()
+            swipe(forward)
+            expect(from)
+            let held = try renderedPixel(XCUIScreen.main.screenshot(), y: 0.62)
+            XCTAssertGreaterThan(held[forward ? 1 : 0], 0.9)
+            app.buttons["Release shortly"].tap()
+            var pixels: [[Double]] = []
+            let end = Date().addingTimeInterval(3.4)
+            while Date() < end {
+                pixels.append(try renderedPixel(XCUIScreen.main.screenshot(), y: 0.62))
+            }
+            let trace = XCTAttachment(string: String(describing: pixels))
+            trace.name = "Rendered swipe \(from) to \(to)"
+            trace.lifetime = .keepAlways
+            add(trace)
+            samples.append(pixels)
+            expect(to)
+        }
+        try delayedSwipe(true, from: "rotated", to: "wide")
+        try delayedSwipe(false, from: "wide", to: "rotated")
+        swipe(true); expect("wide")
+        swipe(true); expect("upright")
+        Thread.sleep(forTimeInterval: 2.2)
+        let upright = try portrait("upright")
+        continueAfterFailure = true
+        XCTAssertTrue(rotated, "Rotated Live still lost its top or bottom")
+        XCTAssertTrue(upright, "Upright still lost its top or bottom")
+        for pixels in samples {
+            // Sample below the lettering. Both fixtures and every valid blend have full blue here.
+            XCTAssertGreaterThan(pixels.map { $0[2] }.min() ?? 0, 0.92)
+            XCTAssertTrue(pixels.contains { $0[0] > 0.15 && $0[1] > 0.15 && $0[0] < 0.85 && $0[1] < 0.85 })
+        }
+    }
+
     func testCrossfadeKeepsActualPixelsVisibleThroughStartAndAutomaticAdvances() throws {
         try assertRenderedCrossfade(startCrossfade())
     }
@@ -178,7 +247,22 @@ final class CanvasUITests: XCTestCase {
     }
 
     func testCrossfadeDelayedMissingAndSupersededMediaPreserveRenderedBackForwardRoute() throws {
-        let app = startCrossfade(["--canvas-ui-crossfade-manual"])
+        try exerciseBackForwardFaults(mixedAspects: false)
+    }
+
+    func testLandscapeCachedReversalAndFailedPortraitLoadKeepRenderedRoute() throws {
+        try exerciseBackForwardFaults(mixedAspects: true)
+    }
+
+    private func exerciseBackForwardFaults(mixedAspects: Bool) throws {
+        let app = startCrossfade(["--canvas-ui-crossfade-manual"] + (mixedAspects ? ["--canvas-ui-mixed-aspects"] : []))
+        if mixedAspects { XCUIDevice.shared.orientation = .landscapeLeft }
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let markerY = mixedAspects ? 0.62 : 0.3
+        func assertLit(_ shot: XCUIScreenshot) throws {
+            let pixel = try renderedPixel(shot, y: mixedAspects ? markerY : 0.5)
+            XCTAssertGreaterThan(mixedAspects ? pixel[2] : (pixel.min() ?? 0), 0.94)
+        }
         let state = app.staticTexts["fixture-player-state"]
         func asset() -> String { state.label.split(separator: ";").first(where: { $0.hasPrefix("asset=") }).map { String($0.dropFirst(6)) } ?? "none" }
         func wait(_ condition: @escaping () -> Bool, timeout: Double = 8) {
@@ -189,13 +273,13 @@ final class CanvasUITests: XCTestCase {
         let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
         func forward() { right.press(forDuration: 0.05, thenDragTo: left) }
         func back() { left.press(forDuration: 0.05, thenDragTo: right) }
-        func marker() throws -> [Double] { try renderedPixel(XCUIScreen.main.screenshot(), y: 0.3) }
+        func marker() throws -> [Double] { try renderedPixel(XCUIScreen.main.screenshot(), y: markerY) }
         func assertVisible(_ expected: String, _ color: [Double], seconds: Double = 2) throws {
             let end = Date().addingTimeInterval(seconds)
             while Date() < end {
                 let shot = XCUIScreen.main.screenshot()
-                XCTAssertGreaterThan(try renderedPixel(shot, y: 0.5).min() ?? 0, 0.94)
-                let shown = try renderedPixel(shot, y: 0.3)
+                try assertLit(shot)
+                let shown = try renderedPixel(shot, y: markerY)
                 for i in 0..<3 { XCTAssertEqual(shown[i], color[i], accuracy: 0.04, "The actual visible photo must match its route identity") }
                 Thread.sleep(forTimeInterval: 0.1)
             }
@@ -229,7 +313,7 @@ final class CanvasUITests: XCTestCase {
         // dark canvas, then require the exact historical image at completion.
         let settled = Date().addingTimeInterval(1.2)
         while Date() < settled {
-            XCTAssertGreaterThan(try renderedPixel(XCUIScreen.main.screenshot(), y: 0.5).min() ?? 0, 0.94)
+            try assertLit(XCUIScreen.main.screenshot())
             Thread.sleep(forTimeInterval: 0.08)
         }
         try assertVisible(first, firstColor)

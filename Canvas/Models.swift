@@ -52,6 +52,11 @@ enum TransitionStyle: String, Codable, CaseIterable, Identifiable {
 
 enum LayoutStyle: String, Codable, CaseIterable, Identifiable {
     case automatic, single, fitBlurred, intelligentFill, solidBackground, pairHorizontal, pairVertical, portraitPair, collageThree, gridFour
+
+    var supportsPairing: Bool {
+        [.automatic, .portraitPair, .pairHorizontal, .pairVertical].contains(self)
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {

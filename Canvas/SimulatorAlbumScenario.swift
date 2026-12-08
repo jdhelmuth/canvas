@@ -209,6 +209,45 @@ struct SimulatorAlbumScenario: View {
 @MainActor
 final class SimulatorCrossfadeMedia: ObservableObject {
     static let shared = SimulatorCrossfadeMedia()
+    static let mixedAspects = ProcessInfo.processInfo.arguments.contains("--canvas-ui-mixed-aspects")
+    // Deliberately landscape catalog dimensions. The current rendition of
+    // the first item is a rotated Live still, the third an upright portrait.
+    static let items = ["rotated", "wide", "upright"].map { id in
+        CanvasMediaItem(id: id, source: .bundled, kind: id == "rotated" ? .livePhoto : .photo,
+            creationDate: nil, filename: id, isFavorite: false, pixelWidth: 480, pixelHeight: 320,
+            albumTitle: "Fixture", appleAsset: nil, localURL: nil, contentHash: nil)
+    }
+    private var fixtures: [String: UIImage] = [:]
+
+    private func fixture(_ id: String) -> UIImage {
+        if let cached = fixtures[id] { return cached }
+        let portrait = id != "wide"
+        let size = portrait ? CGSize(width: 320, height: 480) : CGSize(width: 480, height: 320)
+        let upright = UIGraphicsImageRenderer(size: size).image { context in
+            (portrait ? UIColor.cyan : .magenta).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            if portrait {
+                UIColor.yellow.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 320, height: 96))
+                UIColor.green.setFill()
+                context.fill(CGRect(x: 0, y: 384, width: 320, height: 96))
+            }
+            (id as NSString).draw(at: CGPoint(x: 32, y: 140), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 32)])
+        }
+        let image: UIImage
+        if id == "rotated" {
+            let raw = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 320)).image { context in
+                context.cgContext.translateBy(x: 0, y: 320)
+                context.cgContext.rotate(by: -.pi / 2)
+                upright.draw(at: .zero)
+            }
+            image = UIImage(cgImage: raw.cgImage!, scale: raw.scale, orientation: .right)
+        } else {
+            image = upright
+        }
+        fixtures[id] = image
+        return image
+    }
     enum Mode { case ready, delayed, missing, preview }
     @Published private(set) var status = "ready"
     private var mode: Mode = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-preview") ? .preview : .ready
@@ -232,7 +271,7 @@ final class SimulatorCrossfadeMedia: ObservableObject {
 
     func image(for id: String, preview: @escaping (UIImage) -> Void) async -> UIImage? {
         if colors[id] == nil { colors[id] = colors.count.isMultiple(of: 2) ? .cyan : .magenta }
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 320)).image { context in
+        let image = Self.mixedAspects ? fixture(id) : UIGraphicsImageRenderer(size: CGSize(width: 320, height: 320)).image { context in
             UIColor.white.setFill(); context.fill(CGRect(x: 0, y: 0, width: 320, height: 320))
             colors[id]!.setFill(); context.fill(CGRect(x: 0, y: 80, width: 320, height: 40))
         }
@@ -263,6 +302,14 @@ struct SimulatorCrossfadeControls: View {
                 Button("Delay media") { media.arm(.delayed, keeping: currentID) }
                 Button("Fail media") { media.arm(.missing, keeping: currentID) }
                 Button("Release media") { media.release() }
+                if SimulatorCrossfadeMedia.mixedAspects {
+                    Button("Release shortly") {
+                        Task {
+                            try? await Task.sleep(for: .seconds(1))
+                            media.release()
+                        }
+                    }
+                }
             }
         }
         .font(.caption).padding().background(.white).foregroundStyle(.black)

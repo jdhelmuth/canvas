@@ -97,6 +97,7 @@ struct LivePhotoAssetView: UIViewRepresentable {
                       info?[PHImageErrorKey] == nil,
                       let photo, view.livePhoto == nil else { return }
                 view.livePhoto = photo
+                view.isHidden = false
 #if DEBUG
                 LivePhotoDiagnostics.record("loaded", view: view)
 #endif
@@ -126,6 +127,7 @@ struct LivePhotoAssetView: UIViewRepresentable {
             view.stopPlayback()
             playbackState = LivePhotoPlaybackState()
             view.delegate = self
+            view.isHidden = true
             view.livePhoto = nil
             return requestGeneration
         }
