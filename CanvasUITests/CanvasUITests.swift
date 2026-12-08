@@ -133,12 +133,12 @@ final class CanvasUITests: XCTestCase {
         return app
     }
 
-    private func renderedPixel(_ shot: XCUIScreenshot, x: Double = 0.5, y: Double) throws -> [Double] {
+    private func renderedPixel(_ shot: XCUIScreenshot, x: Double = 0.5, y: Double, sampleSize: CGFloat = 10) throws -> [Double] {
         // Landscape XCTest captures can have portrait backing pixels with
         // rotation metadata. Sample the displayed coordinates in both cases.
         let image = shot.image
-        let sample = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 10)).image { _ in
-            image.draw(at: CGPoint(x: 5 - image.size.width * x, y: 5 - image.size.height * y))
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: sampleSize, height: sampleSize)).image { _ in
+            image.draw(at: CGPoint(x: sampleSize / 2 - image.size.width * x, y: sampleSize / 2 - image.size.height * y))
         }
         let crop = try XCTUnwrap(sample.cgImage)
         var rgba = [UInt8](repeating: 0, count: 4)
@@ -170,7 +170,48 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(markers.contains { $0[0] > 0.12 && $0[0] < 0.88 && $0[1] > 0.12 && $0[1] < 0.88 && $0[2] > 0.94 }, "Actual cyan/magenta pixels must blend, not cut abruptly between photos")
     }
 
-    func testLandscapeSwipeKeepsWholePortraitAndBlendsRenderedFrames() throws {
+    private func checkPortraitEdges(_ shot: XCUIScreenshot, rightHalf: Bool, aspect: CGFloat,
+                                    file: StaticString = #filePath, line: UInt = #line) throws {
+        let canvas = shot.image.size
+        let half = (canvas.width - 8) / 2
+        let center = (rightHalf ? canvas.width - half / 2 : half / 2) / canvas.width
+        let dx = (min(half, canvas.height * aspect) / 2 - 10) / canvas.width
+        let edge = 0.5 / canvas.height
+        let top = try renderedPixel(shot, x: center, y: edge, sampleSize: 1)
+        let bottom = try renderedPixel(shot, x: center, y: 1 - edge, sampleSize: 1)
+        let left = try renderedPixel(shot, x: center - dx, y: 0.62)
+        let right = try renderedPixel(shot, x: center + dx, y: 0.62)
+        XCTAssertTrue(top[0] > 0.9 && top[1] > 0.9 && top[2] < 0.15, "Missing yellow top", file: file, line: line)
+        XCTAssertTrue(bottom[0] < 0.15 && bottom[1] > 0.9 && bottom[2] < 0.15, "Missing green bottom", file: file, line: line)
+        XCTAssertTrue(left[0] > 0.9 && left[1] < 0.15 && left[2] < 0.15, "Missing red side", file: file, line: line)
+        XCTAssertGreaterThan(right.min() ?? 0, 0.9, "Missing white side", file: file, line: line)
+        if canvas.height * aspect < half - 40 {
+            // A narrow portrait retains side margins and its full height.
+            for x in [center - dx - 25 / canvas.width, center + dx + 25 / canvas.width] {
+                XCTAssertLessThan(try renderedPixel(shot, x: x, y: 0.62).max() ?? 1, 0.1, file: file, line: line)
+            }
+        }
+    }
+
+    func testLandscapeMatchingPortraitsReachBothEdges() throws {
+        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-matching-portraits"])
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", ";group=2;"),
+                                               object: app.staticTexts["fixture-player-state"])
+        XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 6), .completed)
+        let shot = XCUIScreen.main.screenshot()
+        let proof = XCTAttachment(screenshot: shot)
+        proof.name = "Matching portraits"
+        proof.lifetime = .keepAlways
+        add(proof)
+        try checkPortraitEdges(shot, rightHalf: false, aspect: 0.7)
+        try checkPortraitEdges(shot, rightHalf: true, aspect: 0.7)
+        // The 10-point sample straddles the 8-point divider.
+        XCTAssertLessThan(try renderedPixel(shot, y: 0.62).max() ?? 1, 0.3)
+    }
+
+    func testLandscapeSwipeKeepsPortraitHeightAndBlendsRenderedFrames() throws {
         let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-slow-fade"])
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -185,24 +226,6 @@ final class CanvasUITests: XCTestCase {
         func swipe(_ forward: Bool) {
             (forward ? right : left).press(forDuration: 0.05, thenDragTo: forward ? left : right)
         }
-        func checkEdges(_ shot: XCUIScreenshot, rightHalf: Bool, aspect: CGFloat) throws {
-            // Compute expected bounds independently from the renderer.
-            let canvas = shot.image.size
-            let half = (canvas.width - 8) / 2
-            let width = min(half, canvas.height * aspect)
-            let height = width / aspect
-            let center = (rightHalf ? canvas.width - half / 2 : half / 2) / canvas.width
-            let dx = 0.48 * width / canvas.width
-            let dy = 0.47 * height / canvas.height
-            let top = try renderedPixel(shot, x: center, y: 0.5 - dy)
-            let bottom = try renderedPixel(shot, x: center, y: 0.5 + dy)
-            let left = try renderedPixel(shot, x: center - dx, y: 0.62)
-            let right = try renderedPixel(shot, x: center + dx, y: 0.62)
-            XCTAssertTrue(top[0] > 0.9 && top[1] > 0.9 && top[2] < 0.15, "Missing yellow top")
-            XCTAssertTrue(bottom[0] < 0.15 && bottom[1] > 0.9 && bottom[2] < 0.15, "Missing green bottom")
-            XCTAssertTrue(left[0] > 0.9 && left[1] < 0.15 && left[2] < 0.15, "Missing red left edge")
-            XCTAssertGreaterThan(right.min() ?? 0, 0.9, "Missing white right edge")
-        }
         func checkPair(_ name: String) throws {
             expect("rotated")
             XCTAssertTrue(state.label.contains(";group=2;"))
@@ -211,8 +234,8 @@ final class CanvasUITests: XCTestCase {
             proof.name = name
             proof.lifetime = .keepAlways
             add(proof)
-            try checkEdges(shot, rightHalf: false, aspect: 2.0 / 3)
-            try checkEdges(shot, rightHalf: true, aspect: 3.0 / 4)
+            try checkPortraitEdges(shot, rightHalf: false, aspect: 9.0 / 16)
+            try checkPortraitEdges(shot, rightHalf: true, aspect: 3.0 / 4)
             XCTAssertGreaterThan(try renderedPixel(shot, x: 0.25, y: 0.62)[1], 0.9)
             XCTAssertLessThan(try renderedPixel(shot, x: 0.75, y: 0.62)[1], 0.1)
         }
@@ -231,6 +254,9 @@ final class CanvasUITests: XCTestCase {
                 for x in [0.25, 0.75] {
                     let pixel = try renderedPixel(shot, x: x, y: 0.62)
                     XCTAssertGreaterThan(pixel[2], 0.92, "Both halves must remain lit during the blend")
+                    // Yellow portrait tops and the magenta landscape both
+                    // have full red. A temporary return to fit would darken it.
+                    XCTAssertGreaterThan(try renderedPixel(shot, x: x, y: 0.008)[0], 0.9)
                     if x == 0.25 { pixels.append(pixel) }
                     else if pixel[0] > 0.15 && pixel[0] < 0.85 { rightBlended = true }
                 }
@@ -253,7 +279,7 @@ final class CanvasUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 2.2)
         XCTAssertTrue(state.label.contains(";group=1;"))
         let odd = XCUIScreen.main.screenshot()
-        try checkEdges(odd, rightHalf: false, aspect: 9.0 / 16)
+        try checkPortraitEdges(odd, rightHalf: false, aspect: 9.0 / 16)
         XCTAssertLessThan(try renderedPixel(odd, x: 0.75, y: 0.62).max() ?? 1, 0.15)
         let proof = XCTAttachment(screenshot: odd)
         proof.name = "odd"

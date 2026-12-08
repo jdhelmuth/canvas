@@ -154,7 +154,7 @@ struct LayoutCanvas: View {
             ForEach(placements, id: \.index) { placement in
                 imageView(
                     at: placement.index,
-                    selectedLayout: selection.style,
+                    selection: selection,
                     viewportSize: placement.frame.size
                 )
                     .frame(width: placement.frame.width, height: placement.frame.height)
@@ -171,7 +171,7 @@ struct LayoutCanvas: View {
     @ViewBuilder
     private func imageView(
         at index: Int,
-        selectedLayout: LayoutStyle,
+        selection: PairLayoutSelection,
         viewportSize: CGSize
     ) -> some View {
         if images.indices.contains(index) {
@@ -180,7 +180,7 @@ struct LayoutCanvas: View {
                 imageSize: image.canvasDisplaySize,
                 viewportSize: viewportSize,
                 preferredMode: framingMode,
-                selectedLayout: selectedLayout
+                selection: selection
             )
             // The plan already preserves the oriented source aspect.
             ZStack(alignment: .topLeading) {

@@ -937,8 +937,7 @@ enum MediaFramingGeometry {
         return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
     }
 
-    static func cropFraction(imageSize: CGSize, viewportSize: CGSize) -> CGFloat {
-        let rendered = renderedSize(imageSize: imageSize, viewportSize: viewportSize, mode: .fillZoom)
+    private static func cropFraction(rendered: CGSize, viewportSize: CGSize) -> CGFloat {
         guard rendered.width > 0, rendered.height > 0 else { return 0 }
         let visibleWidth = min(rendered.width, viewportSize.width)
         let visibleHeight = min(rendered.height, viewportSize.height)
@@ -946,17 +945,25 @@ enum MediaFramingGeometry {
         return max(0, min(1, 1 - visibleFraction))
     }
 
-    // Pair tiles always contain the complete oriented source. Explicit
-    // single, vertical and collage layouts retain their framing preference.
+    /// Select the transform whose scale is pane height / source height.
+    /// A wider portrait needs a centered side crop. A narrower one already
+    /// reaches both edges vertically when fitted. Keep lone portraits intact.
+    static func portraitTileMode(imageSize: CGSize, viewportSize: CGSize, paired: Bool) -> MediaFramingMode {
+        guard paired, imageSize.height > 0, viewportSize.width > 0 else { return .fitWithBorder }
+        let widthAtFullHeight = imageSize.width * (viewportSize.height / imageSize.height)
+        return widthAtFullHeight > viewportSize.width ? .fillZoom : .fitWithBorder
+    }
+
     static func plan(
         imageSize: CGSize,
         viewportSize: CGSize,
         preferredMode: MediaFramingMode,
-        selectedLayout: LayoutStyle
+        selection: PairLayoutSelection
     ) -> Plan {
-        let fillCrop = cropFraction(imageSize: imageSize, viewportSize: viewportSize)
-        let mode: MediaFramingMode = selectedLayout == .pairHorizontal || selectedLayout == .portraitPair
-            ? .fitWithBorder : preferredMode
+        let horizontal = selection.style == .pairHorizontal || selection.style == .portraitPair
+        let mode = horizontal
+            ? portraitTileMode(imageSize: imageSize, viewportSize: viewportSize, paired: selection.indices.count == 2)
+            : preferredMode
         let size = renderedSize(imageSize: imageSize, viewportSize: viewportSize, mode: mode)
         let frame = CGRect(
             x: (viewportSize.width - size.width) / 2,
@@ -964,7 +971,8 @@ enum MediaFramingGeometry {
             width: size.width,
             height: size.height
         )
-        return Plan(mode: mode, renderedFrame: frame, cropFraction: mode == .fillZoom ? fillCrop : 0)
+        let crop = mode == .fillZoom ? cropFraction(rendered: size, viewportSize: viewportSize) : 0
+        return Plan(mode: mode, renderedFrame: frame, cropFraction: crop)
     }
 }
 

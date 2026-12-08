@@ -1440,7 +1440,7 @@ final class CanvasTests: XCTestCase {
         XCTAssertEqual(pair[1].frame.maxX, 1366, accuracy: 0.001)
     }
 
-    func testPortraitHalvesContainEveryEdgeAcrossCommonRatiosAndSavedModes() {
+    func testPortraitPairsMatchHeightAndKeepEqualPanesAcrossRatiosAndSavedModes() {
         let sources = [CGSize(width: 3024, height: 4032), CGSize(width: 2000, height: 3000),
                        CGSize(width: 2268, height: 4032), CGSize(width: 1170, height: 2532)]
         for canvas in [CGSize(width: 2388, height: 1668), CGSize(width: 1366, height: 1024)] {
@@ -1456,16 +1456,26 @@ final class CanvasTests: XCTestCase {
                     for tile in pair {
                         for source in sources {
                             for mode in MediaFramingMode.allCases {
+                                let selection = LayoutCanvasSelectionResolver.selection(style: layout,
+                                    imageSizes: [source, source], canvasSize: canvas)
                                 let plan = MediaFramingGeometry.plan(imageSize: source, viewportSize: tile.frame.size,
-                                    preferredMode: mode, selectedLayout: .pairHorizontal)
+                                    preferredMode: mode, selection: selection)
                                 let rect = plan.renderedFrame
-                                XCTAssertEqual(plan.mode, .fitWithBorder)
-                                XCTAssertEqual(plan.cropFraction, 0)
-                                XCTAssertEqual(rect.width / rect.height, source.width / source.height, accuracy: 0.0001)
+                                let width = canvas.height * source.width / source.height
+                                XCTAssertEqual(rect.minY, 0, accuracy: 0.001)
+                                XCTAssertEqual(rect.maxY, canvas.height, accuracy: 0.001)
+                                XCTAssertEqual(rect.width, width, accuracy: 0.001)
                                 XCTAssertEqual(rect.midX, tile.frame.width / 2, accuracy: 0.001)
-                                XCTAssertEqual(rect.midY, tile.frame.height / 2, accuracy: 0.001)
-                                XCTAssertTrue(CGRect(origin: .zero, size: tile.frame.size).insetBy(dx: -0.001, dy: -0.001).contains(rect))
-                                XCTAssertTrue(abs(rect.width - tile.frame.width) < 0.001 || abs(rect.height - tile.frame.height) < 0.001)
+                                XCTAssertEqual(plan.cropFraction, max(0, 1 - tile.frame.width / width), accuracy: 0.0001)
+
+                                let lone = LayoutCanvasSelectionResolver.selection(style: layout,
+                                    imageSizes: [source], canvasSize: canvas)
+                                let solo = MediaFramingGeometry.plan(imageSize: source, viewportSize: tile.frame.size,
+                                    preferredMode: mode, selection: lone)
+                                XCTAssertEqual(solo.mode, .fitWithBorder)
+                                XCTAssertEqual(solo.cropFraction, 0)
+                                XCTAssertEqual(solo.renderedFrame.width, min(width, tile.frame.width), accuracy: 0.001)
+                                XCTAssertEqual(solo.renderedFrame.midY, canvas.height / 2, accuracy: 0.001)
                             }
                         }
                     }
@@ -1473,6 +1483,19 @@ final class CanvasTests: XCTestCase {
             }
         }
         XCTAssertEqual(InteractivePhotoZoomPolicy.restingScale, 1)
+    }
+
+    func testPairRemovesReportedBarsWithOnlyTheNecessarySideCrop() {
+        // Fitting a 3:4 portrait in this pane leaves about 28 points above and below.
+        let pane = CGSize(width: 763, height: 1073)
+        let pair = PairLayoutSelection(style: .pairHorizontal, indices: [0, 1])
+        let frame = MediaFramingGeometry.plan(imageSize: CGSize(width: 3000, height: 4000),
+            viewportSize: pane, preferredMode: .fitWithBorder, selection: pair).renderedFrame
+        XCTAssertEqual(frame, CGRect(x: -20.875, y: 0, width: 804.75, height: 1073))
+
+        let narrow = MediaFramingGeometry.plan(imageSize: CGSize(width: 900, height: 1600),
+            viewportSize: pane, preferredMode: .fillZoom, selection: pair).renderedFrame
+        XCTAssertEqual(narrow, CGRect(x: 79.71875, y: 0, width: 603.5625, height: 1073))
     }
 
     func testCaptureDateBadgeStyleIsConsistentAndPersistable() {
@@ -1555,7 +1578,7 @@ final class CanvasTests: XCTestCase {
             for mode in MediaFramingMode.allCases {
                 let plan = MediaFramingGeometry.plan(imageSize: CGSize(width: 1600, height: 900),
                     viewportSize: CGSize(width: 768, height: 512), preferredMode: mode,
-                    selectedLayout: layout)
+                    selection: PairLayoutSelection(style: layout, indices: [0, 1]))
                 XCTAssertEqual(plan.mode, mode)
                 XCTAssertEqual(plan.renderedFrame.midX, 384, accuracy: 0.001)
                 XCTAssertEqual(plan.renderedFrame.midY, 256, accuracy: 0.001)
@@ -1570,7 +1593,7 @@ final class CanvasTests: XCTestCase {
             imageSize: CGSize(width: 4032, height: 3024),
             viewportSize: CGSize(width: 1366, height: 1024),
             preferredMode: .fillZoom,
-            selectedLayout: .fitBlurred
+            selection: PairLayoutSelection(style: .fitBlurred, indices: [0])
         )
         XCTAssertEqual(fillPlan.mode, .fillZoom)
         XCTAssertGreaterThanOrEqual(fillPlan.renderedFrame.width, 1366)
@@ -1580,7 +1603,7 @@ final class CanvasTests: XCTestCase {
             imageSize: CGSize(width: 4032, height: 3024),
             viewportSize: CGSize(width: 1366, height: 1024),
             preferredMode: .fitWithBorder,
-            selectedLayout: .fitBlurred
+            selection: PairLayoutSelection(style: .fitBlurred, indices: [0])
         )
         XCTAssertEqual(fitPlan.mode, .fitWithBorder)
         XCTAssertLessThanOrEqual(fitPlan.renderedFrame.width, 1366)
@@ -1611,7 +1634,7 @@ final class CanvasTests: XCTestCase {
             let selected = LayoutCanvasSelectionResolver.selection(style: layout,
                 imageSizes: [image.canvasDisplaySize], canvasSize: canvas)
             return MediaFramingGeometry.plan(imageSize: image.canvasDisplaySize, viewportSize: canvas,
-                preferredMode: .fillZoom, selectedLayout: selected.style).mode
+                preferredMode: .fillZoom, selection: selected).mode
         }
         for orientation in [UIImage.Orientation.left, .right, .leftMirrored, .rightMirrored] {
             let rotated = UIImage(cgImage: raw, scale: 2, orientation: orientation)

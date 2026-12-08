@@ -536,9 +536,13 @@ struct PlayerView: View {
                         ForEach(tiles, id: \.index) { tile in
                             if frame.layoutAssets[tile.index].kind == .livePhoto,
                                let asset = frame.layoutAssets[tile.index].appleAsset {
+                                // Match the still beneath the motion layer when it becomes ready.
+                                let mode = MediaFramingGeometry.portraitTileMode(
+                                    imageSize: frame.layoutImages[tile.index].canvasDisplaySize,
+                                    viewportSize: tile.frame.size, paired: tiles.count == 2)
                                 LivePhotoAssetView(asset: asset, isPlaying: playsLivePhoto,
                                     loop: store.settings.loopLivePhotos, muted: store.settings.videoMuted,
-                                    framingMode: .fitWithBorder)
+                                    framingMode: mode)
                                     .id(asset.localIdentifier)
                                     .frame(width: tile.frame.width, height: tile.frame.height)
                                     .offset(x: tile.frame.minX, y: tile.frame.minY)

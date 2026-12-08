@@ -224,7 +224,12 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     private func fixture(_ id: String) -> UIImage {
         if let cached = fixtures[id] { return cached }
         let portrait = !id.hasPrefix("wide")
-        let width: CGFloat = id == "odd" ? 270 : id == "upright" ? 360 : 320
+        // On the 13-inch iPad, fitting 7:10 into each half leaves about
+        // 2.6% of the screen height empty at each edge. Also exercise a
+        // narrower 9:16 source beside a wider 3:4 in the swipe fixture.
+        let matching = ProcessInfo.processInfo.arguments.contains("--canvas-ui-matching-portraits")
+        let mixedWidth: CGFloat = id == "upright" ? 360 : 270
+        let width = matching && id != "odd" ? 336 : mixedWidth
         let size = portrait ? CGSize(width: width, height: 480) : CGSize(width: 480, height: 320)
         let upright = UIGraphicsImageRenderer(size: size).image { context in
             (portrait ? (id == "upright" ? UIColor.blue : .cyan) : .magenta).setFill()
@@ -235,16 +240,16 @@ final class SimulatorCrossfadeMedia: ObservableObject {
                 UIColor.green.setFill()
                 context.fill(CGRect(x: 0, y: 448, width: width, height: 32))
                 UIColor.red.setFill()
-                context.fill(CGRect(x: 0, y: 32, width: 16, height: 416))
+                context.fill(CGRect(x: 0, y: 32, width: 36, height: 416))
                 UIColor.white.setFill()
-                context.fill(CGRect(x: width - 16, y: 32, width: 16, height: 416))
+                context.fill(CGRect(x: width - 36, y: 32, width: 36, height: 416))
             }
             (id as NSString).draw(at: CGPoint(x: 32, y: 140), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 32)])
         }
         let image: UIImage
         if id == "rotated" {
-            let raw = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 320)).image { context in
-                context.cgContext.translateBy(x: 0, y: 320)
+            let raw = UIGraphicsImageRenderer(size: CGSize(width: size.height, height: size.width)).image { context in
+                context.cgContext.translateBy(x: 0, y: size.width)
                 context.cgContext.rotate(by: -.pi / 2)
                 upright.draw(at: .zero)
             }
