@@ -1479,7 +1479,8 @@ final class CanvasTests: XCTestCase {
 
     func testPortraitPairsMatchHeightAndKeepEqualPanesAcrossRatiosAndSavedModes() {
         let sources = [CGSize(width: 3024, height: 4032), CGSize(width: 2000, height: 3000),
-                       CGSize(width: 2268, height: 4032), CGSize(width: 1170, height: 2532)]
+                       CGSize(width: 2268, height: 4032), CGSize(width: 1170, height: 2532),
+                       CGSize(width: 400, height: 4000)]
         for canvas in [CGSize(width: 2388, height: 1668), CGSize(width: 1366, height: 1024)] {
             for layout in [LayoutStyle.automatic, .portraitPair, .pairHorizontal] {
                 for gap in [CGFloat(0), 8] {
@@ -1645,6 +1646,87 @@ final class CanvasTests: XCTestCase {
         XCTAssertEqual(fitPlan.mode, .fitWithBorder)
         XCTAssertLessThanOrEqual(fitPlan.renderedFrame.width, 1366)
         XCTAssertLessThanOrEqual(fitPlan.renderedFrame.height, 1024)
+    }
+
+    @MainActor
+    func testAnimatedRenditionReplacementKeepsCirclesRoundInBothPanes() async throws {
+        // Keep tile identities while replacing a narrow preview with a wider
+        // rendition and vice versa. An enclosing animation must never apply
+        // the old width to the new pixels, even for a single intermediate frame.
+        func target(width: CGFloat) -> UIImage {
+            UIGraphicsImageRenderer(size: CGSize(width: width, height: 320)).image { context in
+                UIColor.black.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: width, height: 320))
+                UIColor.white.setFill()
+                context.cgContext.fillEllipse(in: CGRect(x: width / 2 - 40, y: 120, width: 80, height: 80))
+                if width == 240 { context.fill(CGRect(x: 110, y: 30, width: 20, height: 20)) }
+            }
+        }
+        let narrow = target(width: 180), standard = target(width: 240)
+        final class Source: ObservableObject { @Published var swapped = false }
+        struct Pair: View {
+            @ObservedObject var source: Source
+            let images: [UIImage]
+            var body: some View {
+                LayoutCanvas(images: source.swapped ? Array(images.reversed()) : images,
+                    style: .automatic, fit: true, background: .black, blurredBackground: false,
+                    spacing: 0, cornerRadius: 0)
+                    .frame(width: 420, height: 320)
+                    .ignoresSafeArea()
+            }
+        }
+        let source = Source()
+        let host = UIHostingController(rootView: Pair(source: source, images: [narrow, standard]))
+        host.safeAreaRegions = []
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        func checkCircles(_ phase: String, standardCenter: Int? = nil) throws {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let shot = UIGraphicsImageRenderer(size: CGSize(width: 420, height: 320), format: format).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds.offsetBy(dx: 210 - host.view.bounds.midX,
+                    dy: 160 - host.view.bounds.midY), afterScreenUpdates: standardCenter != nil)
+            }
+            let proof = XCTAttachment(image: shot)
+            proof.name = phase
+            proof.lifetime = .keepAlways
+            add(proof)
+            let image = try XCTUnwrap(shot.cgImage)
+            var gray = [UInt8](repeating: 0, count: 420 * 320)
+            try gray.withUnsafeMutableBytes { bytes in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 420, height: 320,
+                    bitsPerComponent: 8, bytesPerRow: 420, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+                context.draw(image, in: CGRect(x: 0, y: 0, width: 420, height: 320))
+            }
+            if let standardCenter {
+                // The white registration mark proves the wider rendition actually moved.
+                XCTAssertGreaterThan(gray[40 * 420 + standardCenter], 240)
+                XCTAssertLessThan(gray[40 * 420 + (420 - standardCenter)], 16)
+            }
+            // Inspect both the bright core and faint edges. SwiftUI can
+            // blend two distorted ellipses into an apparently round center.
+            for center in [105, 315] {
+                let peak = gray[160 * 420 + center]
+                XCTAssertGreaterThan(peak, 128)
+                for threshold: UInt8 in [16, max(16, peak) - 8] {
+                    let width = ((center - 100)..<(center + 100)).filter { gray[160 * 420 + $0] > threshold }.count
+                    let height = (60..<260).filter { gray[$0 * 420 + center] > threshold }.count
+                    XCTAssertEqual(width, 80, accuracy: 2, "Pane centered at \(center), threshold \(threshold)")
+                    XCTAssertEqual(height, 80, accuracy: 2, "Pane centered at \(center), threshold \(threshold)")
+                }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        try checkCircles("Initial", standardCenter: 315)
+        withAnimation(.linear(duration: 2)) { source.swapped = true }
+        try await Task.sleep(for: .milliseconds(400))
+        try checkCircles("During replacement")
+        try await Task.sleep(for: .seconds(2))
+        try checkCircles("Settled", standardCenter: 105)
     }
 
     func testFramingUsesUIImageDisplayOrientation() {

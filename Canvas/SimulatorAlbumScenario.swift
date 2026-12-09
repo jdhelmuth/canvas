@@ -243,6 +243,9 @@ final class SimulatorCrossfadeMedia: ObservableObject {
                 context.fill(CGRect(x: 0, y: 32, width: 36, height: 416))
                 UIColor.white.setFill()
                 context.fill(CGRect(x: width - 36, y: 32, width: 36, height: 416))
+                // Keep the measurement clear of the fixture status and the swipe sampling row.
+                UIColor.orange.setFill()
+                context.cgContext.fillEllipse(in: CGRect(x: width / 2 - 40, y: 200, width: 80, height: 80))
             }
             (id as NSString).draw(at: CGPoint(x: 32, y: 140), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 32)])
         }

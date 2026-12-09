@@ -170,6 +170,42 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(markers.contains { $0[0] > 0.12 && $0[0] < 0.88 && $0[1] > 0.12 && $0[1] < 0.88 && $0[2] > 0.94 }, "Actual cyan/magenta pixels must blend, not cut abruptly between photos")
     }
 
+    // Normalize the screenshot to the source height. A full-height portrait
+    // must retain both 80-pixel diameters, even while the entire pair moves.
+    private func checkVisibleCircles(_ shot: XCUIScreenshot) throws -> Int {
+        let image = shot.image
+        let width = Int((480 * image.size.width / image.size.height).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let strip = UIGraphicsImageRenderer(size: CGSize(width: width, height: 100), format: format).image { _ in
+            image.draw(in: CGRect(x: 0, y: -190, width: width, height: 480))
+        }
+        let cg = try XCTUnwrap(strip.cgImage)
+        var pixels = [UInt8](repeating: 0, count: width * 100 * 4)
+        try pixels.withUnsafeMutableBytes { bytes in
+            let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: width, height: 100,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: 100))
+        }
+        func orange(_ x: Int, _ y: Int) -> Bool {
+            let i = (y * width + x) * 4
+            return pixels[i] > 220 && (85...165).contains(pixels[i + 1]) && pixels[i + 2] < 40
+        }
+        var count = 0, x = 0
+        while x < width {
+            guard orange(x, 50) else { x += 1; continue }
+            let start = x
+            while x < width && orange(x, 50) { x += 1 }
+            guard start > 1, x < width - 1 else { continue } // Clipped by the screen during a swipe.
+            let height = (0..<100).filter { orange((start + x) / 2, $0) }.count
+            XCTAssertEqual(x - start, 80, accuracy: 2)
+            XCTAssertEqual(height, 80, accuracy: 2)
+            count += 1
+        }
+        return count
+    }
+
     private func checkPortraitEdges(_ shot: XCUIScreenshot, rightHalf: Bool, aspect: CGFloat,
                                     file: StaticString = #filePath, line: UInt = #line) throws {
         let canvas = shot.image.size
@@ -234,6 +270,7 @@ final class CanvasUITests: XCTestCase {
             proof.name = name
             proof.lifetime = .keepAlways
             add(proof)
+            XCTAssertEqual(try checkVisibleCircles(shot), 2)
             try checkPortraitEdges(shot, rightHalf: false, aspect: 9.0 / 16)
             try checkPortraitEdges(shot, rightHalf: true, aspect: 3.0 / 4)
             XCTAssertGreaterThan(try renderedPixel(shot, x: 0.25, y: 0.62)[1], 0.9)
@@ -248,6 +285,7 @@ final class CanvasUITests: XCTestCase {
             app.buttons["Release shortly"].tap()
             // The blue right-hand portrait and magenta single must share
             // the viewport at a moving, sharp boundary, with no opacity blend.
+            var measuredMovingCircle = false
             var positions: [Int] = []
             var captured = false
             let end = Date().addingTimeInterval(3.6)
@@ -263,6 +301,7 @@ final class CanvasUITests: XCTestCase {
                 if blue > 0 && magenta < 10 {
                     XCTAssertLessThan(blue, magenta)
                     positions.append(magenta)
+                    if try checkVisibleCircles(shot) > 0 { measuredMovingCircle = true }
                     if !captured {
                         let proof = XCTAttachment(screenshot: shot)
                         proof.name = "Moving boundary \(from) to \(to)"
@@ -272,6 +311,7 @@ final class CanvasUITests: XCTestCase {
                     }
                 }
             }
+            XCTAssertTrue(measuredMovingCircle, "Expected an intact circle during the push")
             XCTAssertGreaterThan(Set(positions).count, 1, "Expected a moving edge: \(positions)")
             XCTAssertEqual(positions, forward ? positions.sorted(by: >) : positions.sorted())
             expect(to)

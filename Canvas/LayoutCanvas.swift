@@ -118,6 +118,7 @@ struct LayoutCanvas: View {
                     height: proxy.size.height,
                     alignment: .topLeading
                 )
+                .transaction { $0.animation = nil }
                 content(in: proxy.size)
                     // A pair is positioned in absolute canvas coordinates.
                     // Its content view can report a smaller ideal size than
@@ -158,10 +159,15 @@ struct LayoutCanvas: View {
                     viewportSize: placement.frame.size
                 )
                     .frame(width: placement.frame.width, height: placement.frame.height)
+                    .clipped()
                     .offset(x: placement.frame.minX, y: placement.frame.minY)
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        // Replace pixels and their crop together. Interpolating tile bounds
+        // between renditions can squeeze one image and widen the other.
+        // PlayerView still animates the completed slide for swipes and fades.
+        .transaction { $0.animation = nil }
     }
 
     private func resolvedSelection(in size: CGSize) -> PairLayoutSelection {
@@ -182,21 +188,11 @@ struct LayoutCanvas: View {
                 preferredMode: framingMode,
                 selection: selection
             )
-            // The plan already preserves the oriented source aspect.
-            ZStack(alignment: .topLeading) {
-                Image(uiImage: images[index])
-                    .resizable()
-                    .frame(
-                        width: plan.renderedFrame.width,
-                        height: plan.renderedFrame.height
-                    )
-                    .offset(
-                        x: plan.renderedFrame.minX,
-                        y: plan.renderedFrame.minY
-                    )
-            }
-            .frame(width: viewportSize.width, height: viewportSize.height, alignment: .topLeading)
-            .clipped()
+            // The outer tile centers and clips this uniformly scaled image.
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(image.canvasDisplaySize, contentMode: .fit)
+                .frame(width: plan.renderedFrame.width, height: plan.renderedFrame.height)
         } else { Color.clear }
     }
 }
