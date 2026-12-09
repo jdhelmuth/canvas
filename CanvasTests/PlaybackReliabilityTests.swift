@@ -1804,6 +1804,83 @@ final class StableNavigationTests: XCTestCase {
         await wait({ model.displayedFrame?.id != frame || model.isRecovering }, file: file, line: line)
     }
 
+    func testInteractiveShuffleOnlyConsumesPromotedVisitsAndRetracesAcrossWrap() async throws {
+        let assets = items(4)
+        let store = seededStore([assets[2], assets[0], assets[3], assets[1]])
+        var loads = 0
+        let model = PlaybackViewModel(settings: configuration(), mediaItems: { _ in assets },
+            imageLoader: { _, _ in loads += 1; return UIImage() }, cycleStore: store)
+        defer { model.stop() }
+        model.recordsPlaybackAudit = true
+        await model.reload()
+        let first = model.displayedFrame?.id
+        model.prepareSwipe(1)
+        await wait { model.swipeFrame != nil }
+        XCTAssertEqual(model.swipeFrame?.asset.id, "route-0")
+        XCTAssertEqual(model.displayedFrame?.id, first)
+        XCTAssertEqual(store.load()?.displayedIDs, ["route-2"])
+        model.cancelDrag()
+        XCTAssertNil(model.swipeFrame)
+        XCTAssertEqual(model.displayedFrame?.id, first)
+        XCTAssertEqual(store.load()?.displayedIDs, ["route-2"])
+        func swipe(_ direction: Int) async throws -> String {
+            model.prepareSwipe(direction)
+            await wait { model.swipeFrame != nil }
+            let prepared = try XCTUnwrap(model.swipeFrame)
+            let count = loads
+            model.finishSwipe(direction)
+            XCTAssertEqual(model.displayedFrame?.id, prepared.id)
+            XCTAssertEqual(loads, count)
+            XCTAssertNil(model.swipeFrame)
+            return prepared.asset.id
+        }
+        var route = ["route-2"]
+        for _ in 0..<5 { route.append(try await swipe(1)) }
+        XCTAssertEqual(Array(route.prefix(4)), ["route-2", "route-0", "route-3", "route-1"])
+        let seen = store.load()?.displayedIDs
+        for expected in route.dropLast().reversed() {
+            let actual = try await swipe(-1)
+            XCTAssertEqual(actual, expected)
+            XCTAssertEqual(model.displayedFrame?.audit?.kind, .history)
+        }
+        for expected in route.dropFirst() {
+            let actual = try await swipe(1)
+            XCTAssertEqual(actual, expected)
+        }
+        XCTAssertEqual(store.load()?.displayedIDs, seen)
+    }
+
+    func testInteractiveReverseDiscardsLateLoadAndCancelResumesElapsedTime() async {
+        let assets = items(3)
+        var delayed: CheckedContinuation<UIImage?, Never>?
+        let model = PlaybackViewModel(settings: configuration(shuffle: false), mediaItems: { _ in assets },
+            imageLoader: { item, _ in
+                if item.id == "route-1" { return await withCheckedContinuation { delayed = $0 } }
+                return UIImage()
+            })
+        defer { model.stop() }
+        await model.reload()
+        await wait { model.elapsed > 0 }
+        let elapsed = model.elapsed, first = model.displayedFrame?.id
+        model.prepareSwipe(1)
+        await wait { delayed != nil }
+        model.finishSwipe(1)
+        model.cancelDrag() // A subsequent short drag must leave the released request intact.
+        try? await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(model.elapsed, elapsed)
+        model.finishSwipe(-1)
+        delayed?.resume(returning: UIImage())
+        await wait { model.elapsed > elapsed }
+        XCTAssertEqual(model.displayedFrame?.id, first)
+        XCTAssertNil(model.swipeFrame)
+        model.togglePlaying()
+        model.prepareSwipe(-1)
+        await wait { model.swipeFrame != nil }
+        model.cancelDrag()
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.displayedFrame?.id, first)
+    }
+
     func testLibraryRefreshWhileBackPreservesForwardRouteAndSeenSet() async {
         var assets = items(5)
         let store = seededStore(assets)
@@ -2094,6 +2171,41 @@ final class StableNavigationTests: XCTestCase {
                 pixelHeight: portrait ? 200 : 100, albumTitle: "Route", appleAsset: nil,
                 localURL: nil, contentHash: nil)
         }
+    }
+
+    func testInteractivePairReversalAndNonRepeatingEdgePreservePlayback() async {
+        let assets = interleavedItems().filter { ["a", "wide", "b"].contains($0.id) }
+        let store = seededStore(assets)
+        var value = configuration()
+        value.layout = .automatic
+        value.repeatEnabled = false
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
+            imageLoader: { _, _ in UIImage() }, cycleStore: store)
+        defer { model.stop() }
+        model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+        await model.reload()
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"])
+        model.prepareSwipe(1)
+        await wait { model.swipeFrame?.asset.id == "wide" }
+        model.finishSwipe(1)
+        let last = model.displayedFrame?.id
+        model.prepareSwipe(-1)
+        await wait { model.swipeFrame != nil }
+        XCTAssertEqual(model.swipeFrame?.layoutAssets.map(\.id), ["a", "b"])
+        model.prepareSwipe(1) // Reverse mid-drag into the end of the route.
+        XCTAssertNil(model.swipeFrame)
+        model.finishSwipe(1)
+        XCTAssertEqual(model.displayedFrame?.id, last)
+        XCTAssertTrue(model.isPlaying)
+        model.prepareSwipe(-1)
+        await wait { model.swipeFrame != nil }
+        model.finishSwipe(-1)
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"])
+        model.prepareSwipe(1)
+        await wait { model.swipeFrame != nil }
+        model.finishSwipe(1)
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["wide"])
+        XCTAssertEqual(store.load()?.displayedIDs, ["a", "b", "wide"])
     }
 
     func testPairSurvivesRotationAndBackBeforeStartPreservesOddTail() async {

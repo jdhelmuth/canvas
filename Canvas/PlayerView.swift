@@ -19,11 +19,16 @@ struct PlayerView: View {
     @State private var showDetails = false
     @State private var confirmClearPlaybackLog = false
     @State private var playbackInventory: PlaybackAuditInventory?
-    @State private var lastSwipeTime = Date.distantPast
+    @GestureState private var dragging = false
+    @State private var trackingSwipe = false
+    @State private var dragX: CGFloat = 0
+    @State private var pageWidth: CGFloat = 0
+    @State private var returningFrame: PlaybackViewModel.DisplayedFrame?
+    private var neighbor: PlaybackViewModel.DisplayedFrame? { reduceMotion ? nil : (returningFrame ?? model.swipeFrame) }
     // A presentation survives preview upgrades and the move from foreground
     // to background. A second visit to the same asset gets a fresh identity.
     private struct Surface: Identifiable {
-        let id = UUID()
+        var id = UUID()
         var frame: PlaybackViewModel.DisplayedFrame
     }
     @State private var surfaces: [Surface] = []
@@ -70,7 +75,7 @@ struct PlayerView: View {
                 if ProcessInfo.processInfo.arguments.contains("--canvas-simulator-album-additions")
                     || ProcessInfo.processInfo.arguments.contains("--canvas-ui-navigation")
                     || ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
-                    Text("asset=\(model.currentAsset?.id ?? "none");firstGroup=\(fixtureFirstGroupCount);group=\(model.layoutAssets.count);index=\(model.currentIndex);queue=\(model.queueCount);frame=\(model.displayedFrame?.id.uuidString ?? "none");seen=\(ShuffleCycleStore().load()?.displayedIDs.count ?? 0);warning=\(playbackStatusMessage == nil ? 0 : 1);checking=\(store.library.checkingAlbums ? 1 : 0);resolved=\(store.library.selectionsAreResolved(store.settings.selectedAlbums) ? 1 : 0);settingsWarning=\(store.library.selectionWarning(for: store.settings.selectedAlbums) == nil ? 0 : 1)")
+                    Text("asset=\(model.currentAsset?.id ?? "none");firstGroup=\(fixtureFirstGroupCount);settled=\(surfaces.count == 1 && presentedFrame?.id == model.displayedFrame?.id && neighbor == nil ? 1 : 0);group=\(model.layoutAssets.count);index=\(model.currentIndex);queue=\(model.queueCount);frame=\(model.displayedFrame?.id.uuidString ?? "none");seen=\(ShuffleCycleStore().load()?.displayedIDs.count ?? 0);warning=\(playbackStatusMessage == nil ? 0 : 1);checking=\(store.library.checkingAlbums ? 1 : 0);resolved=\(store.library.selectionsAreResolved(store.settings.selectedAlbums) ? 1 : 0);settingsWarning=\(store.library.selectionWarning(for: store.settings.selectedAlbums) == nil ? 0 : 1)")
                         .font(.caption2).padding().background(.white).foregroundStyle(.black)
                         .accessibilityIdentifier("fixture-player-state")
                         .padding(.bottom, ProcessInfo.processInfo.arguments.contains("--canvas-ui-mixed-aspects") ? 110 : 0)
@@ -158,6 +163,8 @@ struct PlayerView: View {
                     // the monitor's next periodic tick.
                     updateNightDimmingSchedule()
                 } else {
+                    resetDrag()
+                    model.cancelSwipe()
                     finishFrameTransition()
                     playbackAudit.flush()
                 }
@@ -231,6 +238,10 @@ struct PlayerView: View {
             .contentShape(Rectangle())
             .simultaneousGesture(tapGesture)
             .simultaneousGesture(swipeGesture)
+            .onChange(of: dragging) { _, active in
+                // System cancellation resets GestureState without calling onEnded.
+                if !active && trackingSwipe { endDrag(direction: nil) }
+            }
             .simultaneousGesture(magnifyGesture)
             .onLongPressGesture(minimumDuration: 0.55) { if !isEditingLayout { if isLocked { isLocked = false } else { showDetails = true } } }
             GeometryReader { proxy in
@@ -370,8 +381,8 @@ struct PlayerView: View {
     private var media: some View {
         GeometryReader { proxy in
             ZStack {
-                ForEach(surfaces) { surface in
-                    frameLayer(surface.frame, role: surface.id == surfaces.last?.id ? .incoming : .outgoing, in: proxy.size)
+                ForEach(surfaces + (neighbor.map { [Surface(id: $0.id, frame: $0)] } ?? [])) { surface in
+                    frameLayer(surface.frame, foreground: surface.id == surfaces.last?.id, in: proxy.size)
                         .onAppear { animateMountedSurface(surface.id) }
                 }
                 if surfaces.isEmpty {
@@ -392,15 +403,21 @@ struct PlayerView: View {
                 }
 #endif
             }
+            .clipped()
             .background(Color.black)
             .onAppear {
+                pageWidth = proxy.size.width
                 model.updateCanvasSize(proxy.size)
                 present(model.displayedFrame)
             }
             .onChange(of: model.displayedFrame?.id) { _, _ in
                 present(model.displayedFrame)
             }
-            .onChange(of: proxy.size) { _, size in model.updateCanvasSize(size) }
+            .onChange(of: proxy.size) { _, size in
+                resetDrag()
+                pageWidth = size.width
+                model.updateCanvasSize(size)
+            }
         }
         // The media/backdrop surface owns the full display. Controls remain
         // in the parent safe-area layout, so a home-indicator inset cannot
@@ -409,15 +426,12 @@ struct PlayerView: View {
         .ignoresSafeArea()
     }
 
-    /// Give UIKit video surfaces the same contextual backdrop as stills.
-    private func playbackBackdrop(for frame: PlaybackViewModel.DisplayedFrame) -> some View {
-        let images = frame.layoutImages.isEmpty ? [frame.image] : frame.layoutImages
-        return MediaBackdropView(
-            images: images,
-            mode: MediaBackdropResolver.mode(imageCount: images.count, blurredBackground: store.settings.blurBackground),
-            fallback: MediaBackdropView.neutralFallback
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    // Keep the decoded poster visible while the video surface prepares.
+    private func videoPoster(for frame: PlaybackViewModel.DisplayedFrame) -> some View {
+        let framing = store.settings.effectiveFramingMode
+        return LayoutCanvas(images: [frame.image], style: .single, fit: framing.preservesEntireImage,
+            background: MediaBackdropView.neutralFallback, blurredBackground: store.settings.blurBackground,
+            spacing: 0, cornerRadius: 0, framingMode: framing)
     }
 
     private var fullscreenLayout: LayoutStyle {
@@ -429,20 +443,23 @@ struct PlayerView: View {
 
     private func frameLayer(
         _ frame: PlaybackViewModel.DisplayedFrame,
-        role: CanvasFrameTransitionRole,
+        foreground: Bool,
         in size: CGSize
     ) -> some View {
+        let direction = neighbor?.gestureDirection ?? 0
+        let paging = direction != 0
+        let incoming = paging ? !foreground : foreground
         let visualState = CanvasFrameTransitionGeometry.state(
-            style: activeTransitionStyle,
-            role: role,
-            progress: transitionProgress,
+            style: paging ? (direction > 0 ? .slideLeft : .slideRight) : activeTransitionStyle,
+            role: incoming ? .incoming : .outgoing,
+            progress: paging ? SwipeNavigation.progress(translation: dragX, direction: direction, width: size.width) : transitionProgress,
             canvasSize: size
         )
         return frameSurface(
             frame,
             in: size,
-            playsLivePhoto: role == .incoming && model.isPlaying,
-            gestureScale: role == .incoming ? gestureZoom : InteractivePhotoZoomPolicy.restingScale
+            playsMedia: foreground && model.isPlaying,
+            gestureScale: foreground ? gestureZoom : InteractivePhotoZoomPolicy.restingScale
         )
         // Give every frame a non-negotiable viewport before applying visual
         // effects. A transition can move this layer, but it can never feed a
@@ -451,9 +468,9 @@ struct PlayerView: View {
         // Fade the completed photo + backdrop as one surface. Distributing
         // opacity to their individual children lets the dark backdrop show
         // through the photo even over an opaque outgoing frame.
+        .clipped()
         .compositingGroup()
         .modifier(CanvasTransitionModifier(state: visualState))
-        .clipped()
         .transition(.identity)
     }
 
@@ -461,7 +478,7 @@ struct PlayerView: View {
     private func frameSurface(
         _ frame: PlaybackViewModel.DisplayedFrame,
         in size: CGSize,
-        playsLivePhoto: Bool,
+        playsMedia: Bool,
         gestureScale: CGFloat
     ) -> some View {
         let item = frame.asset
@@ -470,10 +487,10 @@ struct PlayerView: View {
             && PairLayoutResolver.orientation(for: frame.image.canvasDisplaySize) == .portrait
         if item.kind == .video, let asset = item.appleAsset {
             ZStack {
-                playbackBackdrop(for: frame)
+                videoPoster(for: frame)
                 VideoAssetView(
                     asset: asset,
-                    isPlaying: model.isPlaying,
+                    isPlaying: playsMedia,
                     muted: store.settings.videoMuted,
                     volume: store.settings.videoVolume,
                     framingMode: store.settings.effectiveFramingMode
@@ -482,10 +499,10 @@ struct PlayerView: View {
             }
         } else if item.kind == .video, let url = item.localURL {
             ZStack {
-                playbackBackdrop(for: frame)
+                videoPoster(for: frame)
                 LocalVideoView(
                     url: url,
-                    isPlaying: model.isPlaying,
+                    isPlaying: playsMedia,
                     muted: store.settings.videoMuted,
                     volume: store.settings.videoVolume,
                     framingMode: store.settings.effectiveFramingMode
@@ -501,7 +518,7 @@ struct PlayerView: View {
                     spacing: 0, cornerRadius: 0, framingMode: framing)
                 LivePhotoAssetView(
                     asset: asset,
-                    isPlaying: playsLivePhoto,
+                    isPlaying: playsMedia,
                     loop: store.settings.loopLivePhotos,
                     muted: store.settings.videoMuted,
                     framingMode: framing
@@ -540,7 +557,7 @@ struct PlayerView: View {
                                 let mode = MediaFramingGeometry.portraitTileMode(
                                     imageSize: frame.layoutImages[tile.index].canvasDisplaySize,
                                     viewportSize: tile.frame.size, paired: tiles.count == 2)
-                                LivePhotoAssetView(asset: asset, isPlaying: playsLivePhoto,
+                                LivePhotoAssetView(asset: asset, isPlaying: playsMedia,
                                     loop: store.settings.loopLivePhotos, muted: store.settings.videoMuted,
                                     framingMode: mode)
                                     .id(asset.localIdentifier)
@@ -589,6 +606,7 @@ struct PlayerView: View {
 
     private func present(_ frame: PlaybackViewModel.DisplayedFrame?) {
         guard frame?.id != presentedFrame?.id else { return }
+        returningFrame = nil
 
         guard let frame else {
             finishFrameTransition()
@@ -632,9 +650,16 @@ struct PlayerView: View {
         surfaces.append(Surface(frame: frame))
     }
 
-    private func animateMountedSurface(_ id: UUID) {
-        guard surfaces.last?.id == id, transitionProgress == 0 else { return }
-        let duration = PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
+    private func animateMountedSurface(_ id: UUID, continuingDrag: Bool = false) {
+        guard surfaces.last?.id == id, continuingDrag || transitionProgress == 0 else { return }
+        var duration = PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
+        if surfaces.last?.frame.gestureDirection != 0 && !reduceMotion {
+            duration = 0.26
+#if DEBUG && targetEnvironment(simulator)
+            // Give screenshot-based UI tests time to sample a delayed release.
+            if ProcessInfo.processInfo.arguments.contains("--canvas-ui-slow-fade") { duration = 2 }
+#endif
+        }
         withAnimation(.easeInOut(duration: duration), completionCriteria: .removed) {
             transitionProgress = 1
         } completion: {
@@ -1039,21 +1064,60 @@ struct PlayerView: View {
     private var tapGesture: some Gesture { TapGesture(count: 2).onEnded { if !isLocked && !isEditingLayout, let asset = model.currentAsset?.appleAsset { Task { await store.library.toggleFavorite(asset) } } }
         .exclusively(before: TapGesture(count: 1).onEnded { if !isLocked && !isEditingLayout { controlsVisible.toggle(); scheduleHide() } }) }
     private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 40).onEnded { value in
-            guard !isLocked && !isEditingLayout else { return }
-            if let direction = SwipeNavigation.direction(for: value.translation) {
-                // SwiftUI may deliver the same completed drag to overlapping
-                // gesture recognizers during a transition. Treat a close pair
-                // of callbacks as one physical swipe.
-                let now = Date()
-                guard now.timeIntervalSince(lastSwipeTime) > 0.18 else { return }
-                lastSwipeTime = now
-                _ = model.navigateByDisplayedGroup(direction: direction, gestureDirection: direction)
-            } else if abs(value.translation.width) < abs(value.translation.height), value.translation.height > 80 {
-                closePlayer()
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { value in
+                guard !isLocked, !isEditingLayout, !showDetails, playbackGateAllows,
+                      let direction = SwipeNavigation.direction(for: value.translation, minimumDistance: 8) else { return }
+                if !trackingSwipe {
+                    finishFrameTransition()
+                    returningFrame = nil
+                    trackingSwipe = true
+                }
+                dragX = value.translation.width
+                model.prepareSwipe(direction)
             }
-            scheduleHide()
+            .onEnded { value in
+                if trackingSwipe {
+                    let direction = SwipeNavigation.release(value.translation,
+                        predicted: value.predictedEndTranslation, width: pageWidth)
+                    endDrag(direction: isLocked || isEditingLayout || showDetails ? nil : direction)
+                }
+                if !isLocked && !isEditingLayout && abs(value.translation.width) < value.translation.height,
+                   value.translation.height > 80 { closePlayer() }
+                scheduleHide()
+            }
+    }
+
+    private func resetDrag() {
+        trackingSwipe = false
+        returningFrame = nil
+        dragX = 0
+    }
+
+    private func endDrag(direction: Int?) {
+        trackingSwipe = false
+        let prepared = model.swipeFrame
+        guard let direction else {
+            returningFrame = prepared
+            model.cancelDrag()
+            withAnimation(.easeOut(duration: 0.2), completionCriteria: .removed) {
+                dragX = 0
+            } completion: {
+                if returningFrame?.id == prepared?.id { returningFrame = nil }
+            }
+            return
         }
+        model.finishSwipe(direction)
+        if !reduceMotion, let prepared, model.displayedFrame?.id == prepared.id {
+            // Promote the mounted neighbor in place. Both full viewports
+            // continue from the finger's last position with identical timing.
+            activeTransitionStyle = direction > 0 ? .slideLeft : .slideRight
+            surfaces.append(Surface(id: prepared.id, frame: prepared))
+            transitionProgress = SwipeNavigation.progress(translation: dragX, direction: direction, width: pageWidth)
+            animateMountedSurface(prepared.id, continuingDrag: true)
+        }
+        resetDrag()
     }
     private var magnifyGesture: some Gesture {
         MagnifyGesture().updating($gestureZoom) { value, state, _ in

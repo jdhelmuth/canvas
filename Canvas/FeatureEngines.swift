@@ -287,6 +287,21 @@ enum MediaBackdropResolver {
 /// command. Keeping this decision pure makes it easy to test and prevents
 /// translation updates from being interpreted as multiple swipes.
 enum SwipeNavigation {
+    // Tracking and release must start from exactly the same geometry.
+    static func progress(translation: CGFloat, direction: Int, width: CGFloat) -> CGFloat {
+        guard width > 0 else { return 0 }
+        return min(1, max(0, -CGFloat(direction) * translation / width))
+    }
+
+    // A deliberate throw can finish early. A slow drag must cover a
+    // meaningful fraction of the viewport, even on a large iPad.
+    static func release(_ translation: CGSize, predicted: CGSize, width: CGFloat) -> Int? {
+        guard width > 0, let direction = direction(for: translation) else { return nil }
+        let projected = -CGFloat(direction) * predicted.width
+        guard abs(translation.width) >= width * 0.25 || projected >= width * 0.35 else { return nil }
+        return direction
+    }
+
     static func direction(for translation: CGSize, minimumDistance: CGFloat = 40) -> Int? {
         guard abs(translation.width) >= minimumDistance,
               abs(translation.width) > abs(translation.height) else { return nil }
@@ -1534,8 +1549,7 @@ struct TransitionEngine {
         TransitionStyle.allCases.filter { !excluded.contains($0) }
     }
 
-    /// Honor an explicit Crossfade on swipes too. Other gesture transitions
-    /// retain their physical direction, independent of the timer's random draw.
+    /// Manual paging follows the finger. Timed playback keeps its configured style.
     static func resolvedStyle(
         preferred: TransitionStyle,
         random: Bool,
@@ -1545,7 +1559,7 @@ struct TransitionEngine {
         gestureDirection: Int
     ) -> TransitionStyle {
         guard gestureDirection == 0 else {
-            if reduceMotion || (!random && preferred == .crossfade) { return .crossfade }
+            if reduceMotion { return .crossfade }
             return gestureDirection > 0 ? .slideLeft : .slideRight
         }
         return choose(

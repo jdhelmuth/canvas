@@ -1,4 +1,4 @@
-# Landscape portrait pairing and Crossfade
+# Landscape portrait pairing and slideshow transitions
 
 ## Build 87 control
 
@@ -14,10 +14,12 @@ Delaying delivery held the outgoing image. On arrival a swipe overrode Crossfade
 - Walk the stable cycle in order. Fill the first open portrait slot from later eligible stills, including Live Photos. Only published IDs count as seen. Intervening landscapes and videos keep their turns. History records the actual partner, so Back and Forward can replay a pair across refreshes and cycle changes.
 - Prefer decoded display dimensions. Check possible partners against the current rendition before publication. If needed, probe catalog landscapes with small local aspect-fit images. This avoids downloading a library to find a rotated edit. Cloud-only edits with misleading dimensions may remain undiscovered until their own turn. Already cropped source pixels cannot be recovered.
 - Stop starting further companion requests after four seconds in a pass. A request already in progress keeps its normal timeout. An incomplete search can continue on the existing repair cadence. Failed items remain eligible. An exact historical pair waits behind the visible slide on transient failure.
-- Reject stale callbacks and conflicting degraded thumbnails. Start the fade when the incoming view mounts. Keep each backing surface until animation completion, including across overlapping timer steps. Live motion has the decoded still underneath. With motion disabled only the still renders.
+- A horizontal drag moves the whole viewport, including both portrait tiles. The adjacent visit uses the same queue, history and decoder as playback. Until that visit is ready the current frame stays in place. A canceled drag resumes the existing timer without consuming a visit. A committed drag promotes the prepared visit, or waits for it. Reversing a pending step cancels it.
+- Manual paging uses a directional slide even when Crossfade is selected. Reduce Motion uses a fade. Automatic playback and button navigation retain the configured transition.
+- Reject stale callbacks and conflicting degraded thumbnails. Start an automatic fade when the incoming view mounts. Keep each backing surface until animation completion, including across overlapping timer steps. Live motion has the decoded still underneath. With motion disabled only the still renders.
 
 ## Regression checks
 
-The landscape swipe UI test starts the regular slideshow with a synthetic provider. A rotated 2:3 Live still and a 3:4 portrait straddle two landscapes in the queue. Four colored bands identify each source edge. The test checks the independently calculated bounds, both halves during delayed forward and reverse blends, the restored pair, both landscapes and the final 9:16 half. The empty right half is intentionally dark. Sample inside the photos at 25% and 75% of display width and 62% of height. Screen recordings can omit display refreshes.
+The landscape swipe UI test starts the regular slideshow with a synthetic provider. A rotated 9:16 Live still and a 3:4 portrait straddle two landscapes in the queue. Four colored bands identify each source edge. The test checks the independently calculated bounds, the moving boundary during delayed forward and reverse slides, cancellation, the restored pair, both landscapes and the final 9:16 half. The empty right half is intentionally dark. The normal-speed test drags both ways on both sides of the pair. The automatic Crossfade test separately checks for blended pixels. Screen recordings can omit display refreshes.
 
-Run the cached reversal, failure, timer overlap, preview, navigation and overlay tests alongside it. Model coverage includes longer gaps, video, rotation, restart, edits, missing dimensions, cancellation and complete cycles. Local verification uses a temporary simulator bundle identifier to preserve the installed app. Physical iCloud timing and native Live motion still require device verification.
+Run the cached reversal, failure, timer overlap, preview, navigation and overlay tests alongside it. Model coverage includes longer gaps, video, rotation, restart, edits, missing dimensions, cancellation and complete cycles. Physical iCloud timing and native Live motion still require device verification.

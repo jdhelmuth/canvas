@@ -95,6 +95,121 @@ final class PlaybackViewModel: ObservableObject {
     private var pendingLayoutRefresh = false
     private var pendingFrameReload = false
 
+    // Run the existing navigator and decoder against a private, copy-on-write
+    // route. It has no store, timer, metadata or prefetch side effects. Only
+    // promotion can consume shuffle IDs or change the visible visit.
+    private var swipe: (draft: PlaybackViewModel, direction: Int, released: Bool)?
+    @Published private(set) var swipeFrame: DisplayedFrame?
+
+    private func copyRoute(from source: PlaybackViewModel) {
+        queue = source.queue
+        futureQueue = source.futureQueue
+        queueCount = source.queueCount
+        currentIndex = source.currentIndex
+        previousIDs = source.previousIDs
+        navigationHistory = source.navigationHistory
+        replayingHistory = source.replayingHistory
+        unpublishedRetryPosition = source.unpublishedRetryPosition
+        shuffleCycle = source.shuffleCycle
+        orderedDisplayed = source.orderedDisplayed
+        deferredIDs = source.deferredIDs
+        decodedImageSizes = source.decodedImageSizes
+        resumeCompanionSearch = source.resumeCompanionSearch
+        needsCompanionRepair = source.needsCompanionRepair
+        auditFailures = source.auditFailures
+    }
+
+    func prepareSwipe(_ direction: Int) {
+        guard sessionActive, playbackAllowed, let displayedFrame, !needsFrameLoad,
+              pendingNavigationDirection == nil, !reloadInFlight, !waitingForAlbums,
+              swipe?.released != true else { return }
+        guard swipe?.direction != direction else { return }
+        cancelTimer()
+        discardSwipe()
+        let draft = PlaybackViewModel(settings: settings, imageLoader: imageLoader,
+            localAspectProbe: localAspectProbe, libraryIsComplete: libraryIsComplete)
+        // Only a complete rendition may be promoted. A thumbnail could still
+        // change orientation, acquire a companion, or need an HQ upgrade.
+        if let load = previewImageLoader {
+            draft.previewImageLoader = { item, size, _ in await load(item, size) { _ in } }
+        }
+        draft.isPlaying = false
+        draft.canvasSize = canvasSize
+        draft.availableItems = availableItems
+        draft.recordsPlaybackAudit = recordsPlaybackAudit
+        draft.displayedFrame = displayedFrame
+        draft.copyRoute(from: self)
+        swipe = (draft, direction, false)
+        guard queueCount > 1, draft.navigateByDisplayedGroup(direction: direction, gestureDirection: direction),
+              let load = draft.loadTask else { return }
+        Task { [weak self, weak draft] in
+            await load.value
+            guard let self, let draft, self.swipe?.draft === draft else { return }
+            if let frame = draft.displayedFrame, frame.id != displayedFrame.id, !draft.isRecovering {
+                self.swipeFrame = frame
+            }
+            if self.swipe?.released == true { self.finishSwipe(direction) }
+        }
+    }
+
+    private func discardSwipe() {
+        swipe?.draft.stop()
+        swipe = nil
+        swipeFrame = nil
+    }
+
+    func cancelDrag() {
+        if swipe?.released != true { cancelSwipe() }
+    }
+
+    func cancelSwipe() {
+        guard swipe != nil else { return }
+        discardSwipe()
+        startTimer()
+    }
+
+    func finishSwipe(_ direction: Int) {
+        if let swipe, swipe.released && direction != swipe.direction {
+            cancelSwipe() // Reverse a still-loading step back to the visible slide.
+            return
+        }
+        if let swipe, swipe.direction == direction, swipe.draft.loadTask == nil {
+            cancelSwipe() // No adjacent slide. Keep the timer and play preference.
+            return
+        }
+        guard let draft = swipe?.draft, swipe?.direction == direction, !draft.isRecovering else {
+            // A failed speculative fetch needs the normal retry and recovery path.
+            cancelSwipe()
+            navigateByDisplayedGroup(direction: direction, gestureDirection: direction)
+            return
+        }
+        guard let frame = swipeFrame else {
+            swipe?.released = true
+            return
+        }
+        loadTask?.cancel()
+        companionRetryTask?.cancel()
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        copyRoute(from: draft)
+        currentMediaDuration = draft.currentMediaDuration
+        displayedImageIsPreview = false
+        elapsed = 0
+        progress = 0
+        overlayCaption = nil
+        overlayPlaceName = nil
+        errorMessage = nil
+        displayedFrame = frame
+        if settings.queueMode == .shuffle { cycleStore?.save(shuffleCycle) }
+        discardSwipe()
+        prefetchImages?(Array(queue.dropFirst(currentIndex + 1).prefix(4)), CGSize(width: 700, height: 700))
+        if needsCompanionRepair { scheduleCompanionRecovery(generation: generation) }
+        loadTask = Task { [weak self] in
+            await self?.refreshOverlayMetadata(for: frame.asset, generation: generation)
+        }
+        startTimer()
+    }
+
     var currentAsset: CanvasMediaItem? { displayedFrame?.asset }
     var currentImage: UIImage? { displayedFrame?.image }
     var layoutImages: [UIImage] { displayedFrame?.layoutImages ?? [] }
@@ -241,6 +356,7 @@ final class PlaybackViewModel: ObservableObject {
     /// End the owning presentation, including work that is waiting on a provider.
     /// A late provider callback cannot publish into a closed slideshow.
     func stop() {
+        cancelSwipe()
         sessionActive = false
         playbackAllowed = false
         loadGeneration &+= 1
@@ -291,6 +407,7 @@ final class PlaybackViewModel: ObservableObject {
     /// loading. Photos can report several changes during startup; each
     /// notification must not cancel and restart the same first frame.
     func reload(settings updatedSettings: CanvasSettings? = nil, rebuildQueue: Bool = false) async {
+        cancelSwipe()
         guard sessionActive else { return }
         if reloadInFlight {
             pendingReload = true
@@ -513,6 +630,7 @@ final class PlaybackViewModel: ObservableObject {
     /// restart only the current timer. Selection and layout edits reconcile
     /// the shuffle cycle and reload companions without forgetting coverage.
     func updateSettings(_ updatedSettings: CanvasSettings) async {
+        cancelSwipe()
         // Photo counts, titles, and cloud mapping refreshes are metadata, not
         // a new user selection. Rebuilding for those changes consumes another
         // frame whenever an album gains a photo. Proven local-ID migrations
@@ -539,6 +657,7 @@ final class PlaybackViewModel: ObservableObject {
     /// slideshow cannot advance items behind the waiting screen.
     func setPlaybackAllowed(_ allowed: Bool) {
         guard sessionActive else { return }
+        if !allowed { cancelSwipe() }
         let changed = playbackAllowed != allowed
         playbackAllowed = allowed
         if allowed {
@@ -584,6 +703,7 @@ final class PlaybackViewModel: ObservableObject {
     /// photo. Refresh that group before navigation can count its new tiles.
     func updateCanvasSize(_ size: CGSize) {
         guard sessionActive, size.width > 0, size.height > 0, size != canvasSize else { return }
+        cancelSwipe()
         let previousGroup = currentGroupIndices
         canvasSize = size
         guard currentGroupIndices != previousGroup else { return }
@@ -598,6 +718,7 @@ final class PlaybackViewModel: ObservableObject {
     /// Gestures and timed steps share the same published route.
     @discardableResult
     func navigateByDisplayedGroup(direction: Int, gestureDirection: Int = 0) -> Bool {
+        cancelSwipe()
         guard sessionActive, playbackAllowed, !pendingLayoutRefresh, !pendingFrameReload else { return false }
         if let pendingDirection = pendingNavigationDirection {
             // Coalesce repeated input while a new destination loads. Reversing
@@ -910,10 +1031,10 @@ final class PlaybackViewModel: ObservableObject {
         isRecovering = true
         pendingNavigationDirection = nil
         errorMessage = "Photos are temporarily unavailable. Canvas will try again shortly."
-        scheduleRecovery(generation: generation)
+        scheduleRecovery(generation: generation, gestureDirection: gestureDirection)
     }
 
-    private func scheduleRecovery(generation: Int) {
+    private func scheduleRecovery(generation: Int, gestureDirection: Int) {
         retryTask?.cancel()
         guard sessionActive, playbackAllowed, isPlaying, !queue.isEmpty else { return }
         let delay = recoveryDelay
@@ -921,7 +1042,7 @@ final class PlaybackViewModel: ObservableObject {
             do { try await Task.sleep(for: delay) } catch { return }
             guard let self, self.sessionActive, self.playbackAllowed, self.isPlaying,
                   self.loadGeneration == generation else { return }
-            self.scheduleLoad(generation: generation, transitionSeed: 1, gestureDirection: 0)
+            self.scheduleLoad(generation: generation, transitionSeed: 1, gestureDirection: gestureDirection)
         }
     }
 
@@ -1115,6 +1236,7 @@ final class PlaybackViewModel: ObservableObject {
         isPreview: Bool,
         preservesIncompletePair: Bool = false
     ) {
+        cancelSwipe()
         var audit: PlaybackAuditContext?
         if recordsPlaybackAudit {
             let inShuffle = settings.queueMode == .shuffle
@@ -1314,7 +1436,7 @@ final class PlaybackViewModel: ObservableObject {
 
     private func startTimer() {
         cancelTimer()
-        guard sessionActive, playbackAllowed, isPlaying, !waitingForAlbums, !isRecovering, !pendingLayoutRefresh, !pendingFrameReload, !queue.isEmpty,
+        guard swipe == nil, sessionActive, playbackAllowed, isPlaying, !waitingForAlbums, !isRecovering, !pendingLayoutRefresh, !pendingFrameReload, !queue.isEmpty,
               let frame = displayedFrame,
               let currentAsset else { return }
 

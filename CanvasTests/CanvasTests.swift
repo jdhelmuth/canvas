@@ -345,10 +345,47 @@ final class CanvasTests: XCTestCase {
         }
     }
 
-    func testExplicitCrossfadeAppliesToBothSwipesAndTimer() {
-        for direction in [-1, 0, 1] {
+    func testPagingKeepsBothViewportsFlushAtEveryDragAndReleasePosition() {
+        let size = CGSize(width: 1210, height: 834)
+        for direction in [-1, 1] {
+            let style: TransitionStyle = direction > 0 ? .slideLeft : .slideRight
+            for x in stride(from: -100, through: 1400, by: 10) {
+                let progress = SwipeNavigation.progress(translation: -CGFloat(direction * x),
+                    direction: direction, width: size.width)
+                let current = CanvasFrameTransitionGeometry.state(style: style, role: .outgoing,
+                    progress: progress, canvasSize: size)
+                let next = CanvasFrameTransitionGeometry.state(style: style, role: .incoming,
+                    progress: progress, canvasSize: size)
+                XCTAssertEqual(current.offset.width, -CGFloat(direction * min(1210, max(0, x))), accuracy: 0.001)
+                XCTAssertEqual(next.offset.width - current.offset.width, CGFloat(direction) * size.width, accuracy: 0.001)
+                XCTAssertEqual(current.opacity, 1)
+                XCTAssertEqual(next.opacity, 1)
+            }
+        }
+    }
+
+    func testDragReleaseUsesDistanceAndProjectedThrow() {
+        func release(_ x: CGFloat, _ projected: CGFloat, y: CGFloat = 0) -> Int? {
+            SwipeNavigation.release(CGSize(width: x, height: y),
+                predicted: CGSize(width: projected, height: y), width: 1000)
+        }
+        XCTAssertNil(release(22, 600))
+        XCTAssertNil(release(120, 150))
+        XCTAssertNil(release(-100, 500))
+        XCTAssertNil(release(-400, -600, y: 500))
+        XCTAssertEqual(release(-90, -500), 1)
+        XCTAssertEqual(release(290, 290), -1)
+    }
+
+    func testCrossfadeIsAutomaticAndReducedMotionSwipesStillNavigate() {
+        XCTAssertEqual(TransitionEngine.resolvedStyle(preferred: .crossfade, random: false,
+            excluded: [], reduceMotion: false, seed: 1, gestureDirection: 0), .crossfade)
+        for direction in [-1, 1] {
             XCTAssertEqual(TransitionEngine.resolvedStyle(preferred: .crossfade, random: false,
-                excluded: [], reduceMotion: false, seed: 1, gestureDirection: direction), .crossfade)
+                excluded: [], reduceMotion: false, seed: 1, gestureDirection: direction),
+                direction > 0 ? .slideLeft : .slideRight)
+            XCTAssertEqual(TransitionEngine.resolvedStyle(preferred: .crossfade, random: true,
+                excluded: [], reduceMotion: true, seed: 1, gestureDirection: direction), .crossfade)
         }
         for (direction, expected) in [(1, TransitionStyle.slideLeft), (-1, .slideRight)] {
             XCTAssertEqual(TransitionEngine.resolvedStyle(preferred: .pageSwipe, random: false,

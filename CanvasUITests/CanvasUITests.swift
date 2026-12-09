@@ -211,13 +211,13 @@ final class CanvasUITests: XCTestCase {
         XCTAssertLessThan(try renderedPixel(shot, y: 0.62).max() ?? 1, 0.3)
     }
 
-    func testLandscapeSwipeKeepsPortraitHeightAndBlendsRenderedFrames() throws {
+    func testLandscapeSwipePushesWholePairAndKeepsPortraitHeight() throws {
         let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-slow-fade"])
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
         let state = app.staticTexts["fixture-player-state"]
         func expect(_ id: String) {
-            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "asset=\(id);"), object: state)
+            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS ';settled=1;'", "asset=\(id);"), object: state)
             XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 6), .completed)
         }
         let window = app.windows.firstMatch
@@ -246,33 +246,50 @@ final class CanvasUITests: XCTestCase {
             let held = try renderedPixel(XCUIScreen.main.screenshot(), x: 0.25, y: 0.62)
             XCTAssertGreaterThan(held[forward ? 1 : 0], 0.9)
             app.buttons["Release shortly"].tap()
-            var pixels: [[Double]] = []
-            var rightBlended = false
-            let end = Date().addingTimeInterval(3.4)
+            // The blue right-hand portrait and magenta single must share
+            // the viewport at a moving, sharp boundary, with no opacity blend.
+            var positions: [Int] = []
+            var captured = false
+            let end = Date().addingTimeInterval(3.6)
             while Date() < end {
                 let shot = XCUIScreen.main.screenshot()
-                for x in [0.25, 0.75] {
-                    let pixel = try renderedPixel(shot, x: x, y: 0.62)
-                    XCTAssertGreaterThan(pixel[2], 0.92, "Both halves must remain lit during the blend")
-                    // Yellow portrait tops and the magenta landscape both
-                    // have full red. A temporary return to fit would darken it.
-                    XCTAssertGreaterThan(try renderedPixel(shot, x: x, y: 0.008)[0], 0.9)
-                    if x == 0.25 { pixels.append(pixel) }
-                    else if pixel[0] > 0.15 && pixel[0] < 0.85 { rightBlended = true }
+                var blue = -1, magenta = 10
+                for i in 1...9 {
+                    let p = try renderedPixel(shot, x: Double(i) / 10, y: 0.62, sampleSize: 2)
+                    if p[2] > 0.95 && p[0] < 0.05 && p[1] < 0.05 { blue = i }
+                    if p[2] > 0.95 && p[0] > 0.95 && p[1] < 0.05 { magenta = min(magenta, i) }
+                }
+                XCTAssertTrue(blue > 0 || magenta < 10, "Neither slide was visible")
+                if blue > 0 && magenta < 10 {
+                    XCTAssertLessThan(blue, magenta)
+                    positions.append(magenta)
+                    if !captured {
+                        let proof = XCTAttachment(screenshot: shot)
+                        proof.name = "Moving boundary \(from) to \(to)"
+                        proof.lifetime = .keepAlways
+                        add(proof)
+                        captured = true
+                    }
                 }
             }
-            let trace = XCTAttachment(string: String(describing: pixels))
-            trace.name = "Rendered swipe \(from) to \(to)"
-            trace.lifetime = .keepAlways
-            add(trace)
-            XCTAssertTrue(pixels.contains { $0[0] > 0.15 && $0[1] > 0.15 && $0[0] < 0.85 && $0[1] < 0.85 })
-            XCTAssertTrue(rightBlended, "The blue partner must blend with magenta too")
+            XCTAssertGreaterThan(Set(positions).count, 1, "Expected a moving edge: \(positions)")
+            XCTAssertEqual(positions, forward ? positions.sorted(by: >) : positions.sorted())
             expect(to)
         }
         try checkPair("rotated")
         try delayedSwipe(true, from: "rotated", to: "wide")
         try delayedSwipe(false, from: "wide", to: "rotated")
         try checkPair("same pair after Back")
+        let before = state.label
+        let short = window.coordinate(withNormalizedOffset: CGVector(dx: 0.66, dy: 0.62))
+        right.press(forDuration: 0.05, thenDragTo: short, withVelocity: .slow, thenHoldForDuration: 0.6)
+        expect("rotated")
+        XCTAssertEqual(state.label, before, "A short drag must snap back without publishing a visit")
+        try checkPair("after canceled drag")
+        right.press(forDuration: 0.05, thenDragTo: left, withVelocity: .slow, thenHoldForDuration: 0.5)
+        expect("wide")
+        left.press(forDuration: 0.05, thenDragTo: right, withVelocity: .slow, thenHoldForDuration: 0.5)
+        try checkPair("after interactive return")
         swipe(true); expect("wide")
         swipe(true); expect("wide2")
         swipe(true); expect("odd")
@@ -285,6 +302,34 @@ final class CanvasUITests: XCTestCase {
         proof.name = "odd"
         proof.lifetime = .keepAlways
         add(proof)
+    }
+
+    func testInteractivePagingBothSidesOfPairAtNormalSpeed() throws {
+        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects"])
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let state = app.staticTexts["fixture-player-state"]
+        func expect(_ id: String, count: Int) {
+            let predicate = NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@ AND label CONTAINS ';settled=1;'",
+                "asset=\(id);", ";group=\(count);")
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: state)],
+                timeout: 6), .completed)
+        }
+        expect("rotated", count: 2)
+        let window = app.windows.firstMatch
+        let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.62))
+        let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.62))
+        func drag(_ forward: Bool) {
+            (forward ? right : left).press(forDuration: 0.05, thenDragTo: forward ? left : right,
+                withVelocity: .slow, thenHoldForDuration: 0.5)
+        }
+        drag(false); expect("odd", count: 1)
+        drag(true); expect("rotated", count: 2)
+        drag(true); expect("wide", count: 1)
+        drag(false); expect("rotated", count: 2)
+        let shot = XCUIScreen.main.screenshot()
+        try checkPortraitEdges(shot, rightHalf: false, aspect: 9.0 / 16)
+        try checkPortraitEdges(shot, rightHalf: true, aspect: 3.0 / 4)
     }
 
     func testCrossfadeKeepsActualPixelsVisibleThroughStartAndAutomaticAdvances() throws {
