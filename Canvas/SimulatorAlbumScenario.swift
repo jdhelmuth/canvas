@@ -212,7 +212,14 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     static let mixedAspects = ProcessInfo.processInfo.arguments.contains("--canvas-ui-mixed-aspects")
     // The rotated primary has stale landscape metadata. Its partner has
     // unknown dimensions and sits beyond two independent landscape slides.
-    static let items = ["rotated", "wide", "wide2", "upright", "odd"].map { id in
+    static let missingPartner = ProcessInfo.processInfo.arguments.contains("--canvas-ui-missing-partner")
+    static let slowPartner = ProcessInfo.processInfo.arguments.contains("--canvas-ui-slow-partner")
+    static let shuffleBoundary = ProcessInfo.processInfo.arguments.contains("--canvas-ui-shuffle-boundary")
+    private static let order = shuffleBoundary ? ["rotated", "upright", "odd"]
+        : slowPartner ? ["wide", "rotated", "upright"]
+        : missingPartner ? ["rotated", "wide", "wide2", "upright"]
+        : ["rotated", "wide", "wide2", "upright", "odd"]
+    static let items = order.map { id in
         let size = id == "upright" ? CGSize.zero : id == "odd"
             ? CGSize(width: 270, height: 480) : CGSize(width: 480, height: 320)
         return CanvasMediaItem(id: id, source: .bundled, kind: id == "rotated" ? .livePhoto : .photo,
@@ -266,6 +273,7 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     enum Mode { case ready, delayed, missing, preview }
     @Published private(set) var status = "ready"
     private var mode: Mode = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-preview") ? .preview : .ready
+    private var partnerUnavailable = missingPartner
     private var excludedID: String?
     private var colors: [String: UIColor] = [:]
     private var pending: [(UIImage, (UIImage) -> Void, CheckedContinuation<UIImage?, Never>)] = []
@@ -275,6 +283,7 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     }
 
     func release() {
+        partnerUnavailable = false
         mode = .ready; status = "ready"
         let callbacks = pending; pending = []
         // Deliberately deliver even canceled callbacks. Production generation
@@ -285,6 +294,10 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     }
 
     func image(for id: String, preview: @escaping (UIImage) -> Void) async -> UIImage? {
+        if Self.slowPartner && id == "upright" {
+            try? await Task.sleep(for: .seconds(2))
+        }
+        if partnerUnavailable && id == "upright" { status = "missing=upright"; return nil }
         if colors[id] == nil { colors[id] = colors.count.isMultiple(of: 2) ? .cyan : .magenta }
         let image = Self.mixedAspects ? fixture(id) : UIGraphicsImageRenderer(size: CGSize(width: 320, height: 320)).image { context in
             UIColor.white.setFill(); context.fill(CGRect(x: 0, y: 0, width: 320, height: 320))

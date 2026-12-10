@@ -55,6 +55,8 @@ final class PlaybackViewModel: ObservableObject {
     private var reloadTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private let recoveryDelay: Duration
+    private let shuffleTailTimeout: Duration
+    private var shuffleSeed: () -> Int
     private var recoveryStartIndex: Int?
     @Published private(set) var isRecovering = false
     @Published private(set) var overlayCaption: String?
@@ -64,6 +66,7 @@ final class PlaybackViewModel: ObservableObject {
     private var futureQueue: [CanvasMediaItem] = []
     private var timerTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
+    private var metadataTask: Task<Void, Never>?
     // Ordered playback needs the same publication-based coverage as shuffle:
     // jumping past the second portrait would skip every intervening slide.
     private var orderedDisplayed = Set<String>()
@@ -127,7 +130,8 @@ final class PlaybackViewModel: ObservableObject {
         cancelTimer()
         discardSwipe()
         let draft = PlaybackViewModel(settings: settings, imageLoader: imageLoader,
-            localAspectProbe: localAspectProbe, libraryIsComplete: libraryIsComplete)
+            localAspectProbe: localAspectProbe, shuffleTailTimeout: shuffleTailTimeout,
+            shuffleSeed: shuffleSeed, libraryIsComplete: libraryIsComplete)
         // Only a complete rendition may be promoted. A thumbnail could still
         // change orientation, acquire a companion, or need an HQ upgrade.
         if let load = previewImageLoader {
@@ -204,9 +208,7 @@ final class PlaybackViewModel: ObservableObject {
         discardSwipe()
         prefetchImages?(Array(queue.dropFirst(currentIndex + 1).prefix(4)), CGSize(width: 700, height: 700))
         if needsCompanionRepair { scheduleCompanionRecovery(generation: generation) }
-        loadTask = Task { [weak self] in
-            await self?.refreshOverlayMetadata(for: frame.asset, generation: generation)
-        }
+        refreshOverlayMetadata(for: frame.asset, generation: generation)
         startTimer()
     }
 
@@ -262,6 +264,8 @@ final class PlaybackViewModel: ObservableObject {
         previewImageLoader: ((CanvasMediaItem, CGSize, @escaping (UIImage) -> Void) async -> UIImage?)? = nil,
         overlayMetadataLoader: ((CanvasMediaItem) async -> (caption: String?, placeName: String?))? = nil,
         recoveryDelay: Duration = .seconds(30),
+        shuffleTailTimeout: Duration = .seconds(12),
+        shuffleSeed: @escaping () -> Int = { Int.random(in: Int.min...Int.max) },
         cycleStore: ShuffleCycleStore? = nil,
         libraryIsComplete: ((CanvasSettings) -> Bool)? = nil
     ) {
@@ -272,6 +276,8 @@ final class PlaybackViewModel: ObservableObject {
         self.previewImageLoader = previewImageLoader
         self.overlayMetadataLoader = overlayMetadataLoader
         self.recoveryDelay = recoveryDelay
+        self.shuffleTailTimeout = shuffleTailTimeout
+        self.shuffleSeed = shuffleSeed
         self.cycleStore = cycleStore
         self.libraryIsComplete = libraryIsComplete
     }
@@ -279,6 +285,7 @@ final class PlaybackViewModel: ObservableObject {
     deinit {
         timerTask?.cancel()
         loadTask?.cancel()
+        metadataTask?.cancel()
         reloadTask?.cancel()
         retryTask?.cancel()
         companionRetryTask?.cancel()
@@ -318,6 +325,7 @@ final class PlaybackViewModel: ObservableObject {
         }
 #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade") {
+            if SimulatorCrossfadeMedia.shuffleBoundary { shuffleSeed = { 73 } }
             if SimulatorCrossfadeMedia.mixedAspects {
                 mediaItems = { _ in SimulatorCrossfadeMedia.items }
             }
@@ -325,7 +333,11 @@ final class PlaybackViewModel: ObservableObject {
                 await SimulatorCrossfadeMedia.shared.image(for: item.id, preview: onPreview)
             }
             imageLoader = { item, _ in
-                await SimulatorCrossfadeMedia.shared.image(for: item.id, preview: { _ in })
+                // On rollover the rotated Live still becomes the companion.
+                if SimulatorCrossfadeMedia.shuffleBoundary && item.id == "rotated" {
+                    try? await Task.sleep(for: .milliseconds(650))
+                }
+                return await SimulatorCrossfadeMedia.shared.image(for: item.id, preview: { _ in })
             }
         }
         if ProcessInfo.processInfo.arguments.contains("--canvas-simulator-portrait-pairing"),
@@ -363,6 +375,8 @@ final class PlaybackViewModel: ObservableObject {
         cancelTimer()
         loadTask?.cancel()
         loadTask = nil
+        metadataTask?.cancel()
+        metadataTask = nil
         reloadTask?.cancel()
         reloadTask = nil
         retryTask?.cancel()
@@ -478,10 +492,12 @@ final class PlaybackViewModel: ObservableObject {
             let byID = Dictionary(ordered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             // A completed saved cycle may start a new one on reopening.
             let retainsCurrent = identityToPreserve.map { byID[$0] != nil } ?? false
-            if (!retainsCurrent || waitingForAlbums) && !ordered.isEmpty && shuffleCycle.pendingIDs().isEmpty
-                && settings.repeatEnabled && (libraryIsComplete?(settings) ?? true) {
-                shuffleCycle.beginNextCycle(QueueBuilder.buildNextCycle(ordered, mode: .shuffle,
-                    previousIDs: shuffleCycle.lastGroupIDs, shuffleSeed: Int.random(in: Int.min...Int.max)))
+            // While albums resolve on launch the queue can have an index
+            // even though no visit has been displayed to resume.
+            if (!retainsCurrent || (waitingForAlbums && displayedFrame == nil)),
+               !ordered.isEmpty && shuffleCycle.pendingIDs().isEmpty
+                && (libraryIsComplete?(settings) ?? true) {
+                beginShuffleCycle()
             }
             candidateQueue = shuffleCycle.orderedIDs.compactMap { byID[$0] }
             cycleStore?.save(shuffleCycle)
@@ -506,18 +522,9 @@ final class PlaybackViewModel: ObservableObject {
             )
         }
         let preservedID = identityToPreserve.flatMap { id in candidateQueue.contains { $0.id == id } ? id : nil }
-        let completedShuffle = settings.queueMode == .shuffle && !candidateQueue.isEmpty
-            && !settings.repeatEnabled && shuffleCycle.pendingIDs().isEmpty
-            && (libraryIsComplete?(settings) ?? true)
-        let completedFrameID = completedShuffle
-            ? (shuffleCycle.lastGroupIDs.first(where: { id in candidateQueue.contains { $0.id == id } })
-                ?? candidateQueue.last?.id) : nil
         let resumeID = replayingHistory ? historicalTargetID : settings.queueMode == .shuffle
-            ? ((isRecovering || (waitingForAlbums && displayedFrame == nil) ? nil : preservedID) ?? shuffleCycle.pendingIDs().first ?? completedFrameID)
+            ? ((isRecovering || (waitingForAlbums && displayedFrame == nil) ? nil : preservedID) ?? shuffleCycle.pendingIDs().first)
             : identityToPreserve
-        // Reopening a finished non-repeating slideshow shows its final photo
-        // paused, rather than leaving an empty player waiting for an image.
-        if completedShuffle { isPlaying = false }
         let candidateIndex = PlaybackQueueIdentity.index(
             for: resumeID,
             in: candidateQueue,
@@ -612,11 +619,6 @@ final class PlaybackViewModel: ObservableObject {
             return
         }
 
-        if settings.queueMode == .shuffle && resumeID == nil && !queue.isEmpty {
-            isPlaying = false
-            pendingFrameReload = false
-            return
-        }
         guard playbackAllowed else { return }
         await loadCurrent(generation: generation, transitionSeed: 1, gestureDirection: 0)
         guard !Task.isCancelled, loadGeneration == generation else { return }
@@ -902,6 +904,33 @@ final class PlaybackViewModel: ObservableObject {
         return true
     }
 
+    private func beginShuffleCycle(deferring failed: Set<String> = []) {
+        let previous = shuffleCycle.orderedIDs.compactMap { availableItems[$0] }
+        let outgoing = Set(shuffleCycle.lastGroupIDs)
+        var next = QueueBuilder.buildNextCycle(previous, mode: .shuffle,
+            previousIDs: shuffleCycle.lastGroupIDs, shuffleSeed: shuffleSeed())
+        // Keep failures eligible, but give a different playable photo the
+        // first turn. A coincidentally identical shuffle can also be changed
+        // without moving the outgoing slide back to the front.
+        if !failed.isEmpty {
+            // Retry before the outgoing group when possible. Always putting a
+            // slow asset last would subject it to the short deadline forever.
+            let playable = next.filter { !failed.contains($0.id) }
+            let retry = next.filter { failed.contains($0.id) }
+            let split = max(1, playable.firstIndex { outgoing.contains($0.id) } ?? playable.count)
+            next = Array(playable.prefix(split)) + retry + playable.dropFirst(split)
+        }
+        if next.count > 1, next.map(\.id) == shuffleCycle.orderedIDs {
+            if !outgoing.contains(next[1].id), !failed.contains(next[1].id) {
+                next.swapAt(0, 1)
+            } else if next.count > 2 {
+                next.swapAt(next.count - 2, next.count - 1)
+            }
+        }
+        deferredIDs = failed
+        shuffleCycle.beginNextCycle(next)
+    }
+
     private func advanceShuffle(gestureDirection: Int) -> Bool {
         let byID = availableItems
         var pending = shuffleCycle.pendingIDs()
@@ -912,18 +941,7 @@ final class PlaybackViewModel: ObservableObject {
                 errorMessage = displayedFrame == nil ? "Waiting for selected albums. Your shuffle progress is saved." : nil
                 return false
             }
-            guard settings.repeatEnabled else {
-                isPlaying = false
-                cancelTimer()
-                return false
-            }
-            let nextCycle = settings.shuffleEachLoop
-                ? QueueBuilder.buildNextCycle(shuffleCycle.orderedIDs.compactMap { byID[$0] }, mode: .shuffle, previousIDs: shuffleCycle.lastGroupIDs,
-                                               shuffleSeed: Int.random(in: Int.min...Int.max))
-                : QueueBuilder.buildNextCycle(shuffleCycle.orderedIDs.compactMap { byID[$0] }, mode: .albumOrder,
-                                               previousIDs: shuffleCycle.lastGroupIDs)
-            deferredIDs.removeAll()
-            shuffleCycle.beginNextCycle(nextCycle)
+            beginShuffleCycle()
             pending = shuffleCycle.pendingIDs()
         }
         queue = shuffleCycle.orderedIDs.compactMap { byID[$0] }
@@ -962,6 +980,7 @@ final class PlaybackViewModel: ObservableObject {
     private func scheduleLoad(generation: Int, transitionSeed: UInt64, gestureDirection: Int) {
         guard sessionActive, playbackAllowed else { return }
         retryTask?.cancel()
+        companionRetryTask?.cancel()
         loadTask?.cancel()
         loadTask = Task { [weak self] in
             guard let self else { return }
@@ -981,7 +1000,7 @@ final class PlaybackViewModel: ObservableObject {
         if let recoveryStartIndex, queue.indices.contains(recoveryStartIndex) {
             currentIndex = recoveryStartIndex
         }
-        let firstAttemptIndex = currentIndex
+        var firstAttemptIndex = currentIndex
         var attempted = 0
         var attemptedIDs = Set<String>()
         while attempted < queue.count {
@@ -1001,11 +1020,25 @@ final class PlaybackViewModel: ObservableObject {
             if replayingHistory { break }
             attempted += 1
             guard attempted < queue.count else { break }
-            if settings.queueMode == .shuffle && !replayingHistory {
-                guard let next = queue.firstIndex(where: {
+            if settings.queueMode == .shuffle {
+                if let next = queue.firstIndex(where: {
                     !shuffleCycle.displayedIDs.contains($0.id) && !attemptedIDs.contains($0.id)
-                }) else { break }
-                currentIndex = next
+                }) {
+                    currentIndex = next
+                } else {
+                    // Only failed items remain. Never count them as displayed.
+                    // Cross once into a full cycle if another previously shown
+                    // photo can replace this slide. An empty new seen set and
+                    // the per-pass attempt limit prevent an all-failed loop.
+                    guard pendingNavigationDirection == 1 || displayedFrame == nil || isRecovering,
+                          libraryIsComplete?(settings) ?? true,
+                          queue.contains(where: { shuffleCycle.displayedIDs.contains($0.id)
+                              && (displayedFrame == nil || $0.id != currentAsset?.id) }) else { break }
+                    beginShuffleCycle(deferring: attemptedIDs)
+                    queue = shuffleCycle.orderedIDs.compactMap { availableItems[$0] }
+                    currentIndex = 0
+                    firstAttemptIndex = 0
+                }
             } else if settings.layout.supportsPairing {
                 deferredIDs.insert(queue[currentIndex].id)
                 guard let next = queue.firstIndex(where: {
@@ -1046,11 +1079,34 @@ final class PlaybackViewModel: ObservableObject {
         }
     }
 
-    private func loadFrame(generation: Int, transitionSeed: UInt64, gestureDirection: Int) async -> Bool {
+    // A stalled final download must yield even if the provider ignores
+    // cancellation. Reuse the same single-completion gate as PhotoKit so a
+    // late result cannot publish into the next cycle or resume twice.
+    private func loadImage(bounded: Bool, fetch: @escaping @MainActor () async -> UIImage?) async -> UIImage? {
+        guard bounded else { return await fetch() }
+        let request = PhotoImageRequest()
+        let load = Task {
+            if let image = await fetch() { request.finish(.success(image)) }
+            else { request.finish(.failure(PhotoLibraryError.imageUnavailable)) }
+        }
+        let timeout = Task { [shuffleTailTimeout] in
+            do { try await Task.sleep(for: shuffleTailTimeout) } catch { return }
+            request.finish(.failure(PhotoLibraryError.imageUnavailable))
+        }
+        defer { load.cancel(); timeout.cancel() }
+        return try? await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { request.install($0) }
+        } onCancel: {
+            request.finish(.failure(CancellationError()))
+        }
+    }
+
+    private func loadFrame(generation: Int, transitionSeed: UInt64, gestureDirection: Int, repairing: Bool = false) async -> Bool {
         guard !Task.isCancelled, loadGeneration == generation else { return false }
         guard let asset = queue.indices.contains(currentIndex) ? queue[currentIndex] : nil else { return false }
         guard previewImageLoader != nil || imageLoader != nil else { return false }
-        let retainedFrame = pendingLayoutRefresh && !pendingFrameReload && !isRecovering && displayedFrame?.asset.id == asset.id ? displayedFrame : nil
+        let retainedFrame = (pendingLayoutRefresh || repairing) && !pendingFrameReload && !isRecovering && displayedFrame?.asset.id == asset.id ? displayedFrame : nil
+        if repairing && retainedFrame == nil { return false }
         if retainedFrame == nil {
             elapsed = 0
             progress = 0
@@ -1068,6 +1124,14 @@ final class PlaybackViewModel: ObservableObject {
         }
         guard !Task.isCancelled, loadGeneration == generation else { return false }
         let expectedID = asset.id
+        let advancingShuffle = settings.queueMode == .shuffle && !replayingHistory
+            && (pendingNavigationDirection == 1 || displayedFrame == nil || isRecovering)
+        // Only distinguish the final one or two items. Avoid allocating a
+        // second full pending queue for every photo in a large album.
+        let seen = shuffleCycle.displayedIDs
+        let remaining = advancingShuffle
+            ? shuffleCycle.orderedIDs.lazy.filter { !seen.contains($0) }.prefix(3).count : 0
+        let boundTail = remaining == 1 && !shuffleCycle.displayedIDs.isEmpty
         let image: UIImage?
         if let retainedFrame {
             image = retainedFrame.image
@@ -1077,7 +1141,7 @@ final class PlaybackViewModel: ObservableObject {
             // navigation generation alone cannot distinguish those callbacks.
             let request = UUID()
             activePreviewRequest = request
-            image = await previewImageLoader(asset, CGSize(width: 1800, height: 1800)) { [weak self] preview in
+            let onPreview: (UIImage) -> Void = { [weak self] preview in
                 Task { @MainActor in
                     guard let self, self.activePreviewRequest == request else { return }
                     let currentID = self.queue.indices.contains(self.currentIndex) ? self.queue[self.currentIndex].id : ""
@@ -1116,9 +1180,14 @@ final class PlaybackViewModel: ObservableObject {
                     )
                 }
             }
+            image = await loadImage(bounded: boundTail) {
+                await previewImageLoader(asset, CGSize(width: 1800, height: 1800), onPreview)
+            }
             if activePreviewRequest == request { activePreviewRequest = nil }
         } else if let imageLoader {
-            image = await imageLoader(asset, CGSize(width: 1800, height: 1800))
+            image = await loadImage(bounded: boundTail) {
+                await imageLoader(asset, CGSize(width: 1800, height: 1800))
+            }
         } else {
             return false
         }
@@ -1139,9 +1208,9 @@ final class PlaybackViewModel: ObservableObject {
             }
             resumeCompanionSearch = nil
             var missingCompanion = false
-            // Bound serial work on a cloud-heavy album. An in-flight image
-            // keeps its normal request timeout. Further attempts can resume
-            // during recovery without holding the visible slide indefinitely.
+            // Bound serial work on a cloud-heavy album. A final shuffle
+            // companion also has a delivery deadline. Further attempts can
+            // resume during recovery.
             let deadline = ContinuousClock.now + .seconds(4)
             for companion in companions {
                 guard !Task.isCancelled, loadGeneration == generation else { return false }
@@ -1164,12 +1233,10 @@ final class PlaybackViewModel: ObservableObject {
                    retainedFrame.layoutImages.indices.contains(index) {
                     companionImage = retainedFrame.layoutImages[index]
                 } else {
-                    if let imageLoader {
-                        companionImage = await imageLoader(companion, CGSize(width: 1000, height: 1000))
-                    } else if let previewImageLoader {
-                        companionImage = await previewImageLoader(companion, CGSize(width: 1000, height: 1000)) { _ in }
-                    } else {
-                        companionImage = nil
+                    companionImage = await loadImage(bounded: horizontal && remaining == 2) { [imageLoader, previewImageLoader] in
+                        let size = CGSize(width: 1000, height: 1000)
+                        if let imageLoader { return await imageLoader(companion, size) }
+                        return await previewImageLoader?(companion, size) { _ in }
                     }
                 }
                 if let companionImage {
@@ -1200,7 +1267,16 @@ final class PlaybackViewModel: ObservableObject {
                 loadedAssets = selected.map(\.0)
                 loadedImages = selected.map(\.1)
             }
+            if repairing {
+                // A drag may already have staged a different route, or a
+                // refresh may have removed the candidate during the download.
+                guard swipe == nil, displayedFrame?.id == retainedFrame?.id,
+                      loadedAssets.allSatisfy({ availableItems[$0.id] != nil }) else { return false }
+            }
             needsCompanionRepair = missingCompanion
+            // A failed probe is still the same visit. Leave the pixels,
+            // audit, route and running timer alone.
+            if repairing && loadedAssets.map(\.id) == layoutAssets.map(\.id) { return false }
             commitDisplayedFrame(
                 asset: asset,
                 images: loadedImages,
@@ -1211,16 +1287,17 @@ final class PlaybackViewModel: ObservableObject {
                 isPreview: false,
                 preservesIncompletePair: missingCompanion && loadedAssets.count == 1 && settings.layout.supportsPairing
             )
+            if repairing { return true }
             if missingCompanion { scheduleCompanionRecovery(generation: generation) }
             else { companionRetryTask?.cancel() }
-            await refreshOverlayMetadata(for: asset, generation: generation)
+            refreshOverlayMetadata(for: asset, generation: generation)
             return true
         }
         // A preview already on this same item can stand in when HQ is missing.
         // Reusing a last-good still after a failed load is not a successful
         // recovery; skip/recovery must keep walking the queue.
         if displayedFrame?.asset.id == expectedID, displayedImageIsPreview, !isRecovering, !pendingFrameReload {
-            await refreshOverlayMetadata(for: asset, generation: generation)
+            refreshOverlayMetadata(for: asset, generation: generation)
             return true
         }
         return false
@@ -1296,16 +1373,22 @@ final class PlaybackViewModel: ObservableObject {
         }
     }
 
-    private func refreshOverlayMetadata(for asset: CanvasMediaItem, generation: Int) async {
+    private func refreshOverlayMetadata(for asset: CanvasMediaItem, generation: Int) {
+        metadataTask?.cancel()
         guard let overlayMetadataLoader else {
             overlayCaption = nil
             overlayPlaceName = nil
             return
         }
-        let fields = await overlayMetadataLoader(asset)
-        guard sessionActive, loadGeneration == generation, displayedFrame?.asset.id == asset.id else { return }
-        overlayCaption = fields.caption
-        overlayPlaceName = fields.placeName
+        // Optional captions must never hold the slideshow timer behind a
+        // separate Photos data request. Only the latest request may label it.
+        metadataTask = Task { [weak self] in
+            let fields = await overlayMetadataLoader(asset)
+            guard let self, !Task.isCancelled, self.sessionActive, self.loadGeneration == generation,
+                  self.displayedFrame?.asset.id == asset.id else { return }
+            self.overlayCaption = fields.caption
+            self.overlayPlaceName = fields.placeName
+        }
     }
 
     private var targetCanvasSize: CGSize {
@@ -1345,11 +1428,15 @@ final class PlaybackViewModel: ObservableObject {
             }
             if replayingHistory { return [] }
         }
-        if settings.queueMode == .shuffle, navigationHistory.current == nil,
-           shuffleCycle.pendingIDs().isEmpty, shuffleCycle.lastGroupIDs.first == primary.id {
-            return shuffleCycle.lastGroupIDs.dropFirst().prefix(1).compactMap { availableItems[$0] }
+        var seen = cycleDisplayed
+        if settings.queueMode == .shuffle && seen.isEmpty {
+            // A separated partner can otherwise pull the outgoing portrait
+            // straight back into the first slide despite the queue ordering.
+            seen.formUnion(deferredIDs)
+            if !shuffleCycle.lastGroupIDs.contains(primary.id) {
+                seen.formUnion(shuffleCycle.lastGroupIDs)
+            }
         }
-        let seen = cycleDisplayed
         // Extending Back selects the last planned group. Its partner can
         // only follow its start, even when an earlier pair is still unseen.
         let extendingBack = pendingNavigationDirection == -1
@@ -1396,14 +1483,20 @@ final class PlaybackViewModel: ObservableObject {
               let id = displayedFrame?.asset.id else { return }
         companionRetryGeneration = generation
         companionRetryTask = Task { [weak self, recoveryDelay] in
-            do { try await Task.sleep(for: recoveryDelay) } catch { return }
-            guard let self, self.sessionActive, self.playbackAllowed, self.isPlaying,
-                  self.loadGeneration == generation, self.currentAsset?.id == id,
-                  self.queue.indices.contains(self.currentIndex), self.queue[self.currentIndex].id == id else { return }
-            self.companionRetryTask = nil
-            self.pendingLayoutRefresh = true
-            self.cancelTimer()
-            self.scheduleLoad(generation: generation, transitionSeed: 1, gestureDirection: 0)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: recoveryDelay) } catch { return }
+                guard let self, self.sessionActive, self.playbackAllowed, self.isPlaying,
+                      self.needsCompanionRepair, self.loadGeneration == generation, self.currentAsset?.id == id,
+                      self.queue.indices.contains(self.currentIndex), self.queue[self.currentIndex].id == id else { return }
+                // Repair is optional. Unlike rotation it must not lock manual
+                // navigation or suspend autoplay while iCloud responds.
+                guard self.swipe == nil else { continue }
+                let changed = await self.loadFrame(generation: generation, transitionSeed: 1,
+                                                   gestureDirection: 0, repairing: true)
+                guard !Task.isCancelled, self.loadGeneration == generation else { return }
+                if changed { self.startTimer() }
+                if !self.needsCompanionRepair { return }
+            }
         }
     }
 

@@ -1497,6 +1497,11 @@ enum CaptureDateOverlayGeometry {
         let gap = max(0, spacing)
         switch selection.style {
         case .pairHorizontal, .portraitPair:
+            // Reserve a divider and two panes only for two displayed photos.
+            // The same viewport positions the still, Live motion and date.
+            if selection.indices.count == 1, let index = selection.indices.first {
+                return [TileFrame(index: index, frame: CGRect(origin: .zero, size: canvasSize))]
+            }
             let width = max(0, (canvasSize.width - gap) / 2)
             return selection.indices.prefix(2).enumerated().map { offset, index in
                 TileFrame(index: index, frame: CGRect(x: CGFloat(offset) * (width + gap), y: 0, width: width, height: canvasSize.height))

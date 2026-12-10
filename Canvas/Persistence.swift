@@ -197,6 +197,16 @@ final class AppStore: ObservableObject {
                     $0.livePhotoDuration = $0.photoDuration
                     $0.transitionDuration = ProcessInfo.processInfo.arguments.contains("--canvas-ui-slow-fade") ? 2 : 1
                 }
+                if SimulatorCrossfadeMedia.shuffleBoundary {
+                    $0.queueMode = .shuffle
+                    $0.repeatEnabled = false
+                    $0.shuffleEachLoop = false
+                    if !ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-manual") {
+                        $0.photoDuration = 4
+                        $0.livePhotoDuration = 4
+                    }
+                    ShuffleCycleStore().save(ShuffleCycle(orderedIDs: SimulatorCrossfadeMedia.items.map(\.id)))
+                }
                 $0.schedules = []; $0.lockControls = false
             }
         }

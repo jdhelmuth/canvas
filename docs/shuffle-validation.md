@@ -37,17 +37,25 @@ Removed and re-added IDs remain seen until that cycle completes.
 
 Only successfully displayed tiles count. Failed preloads never count, failed
 companions receive another turn, and unavailable cloud photos remain pending.
-After all currently loadable unseen photos appear, Canvas retains the last frame
-and retries the remaining photos every 30 seconds instead of repeating seen ones.
-Each PhotoKit request has a 60-second timeout and finishes/cancels exactly once.
-A permanently unavailable eligible photo must become available or be excluded
-from Canvas before a new full cycle can begin. No Photos library writes were
-added; user photos and album membership are untouched.
+If the remaining items fail and another photo can play, Canvas starts a
+fresh full cycle and keeps those failures eligible. It retains the visible
+frame while loading and retries when no alternative is available. Unresolved
+album selections still wait for reconciliation. The normal PhotoKit timeout
+is 60 seconds. A final pending shuffle photo or final portrait companion
+gets 12 seconds before playback can move on. Late callbacks cannot publish.
 
-A completed cycle respects Repeat and Reshuffle each loop. The next shuffled
-cycle moves outgoing tiles to the end to avoid an immediate repeat where enough
-other photos exist. Explicit Back navigation still replays history by design.
-One-photo/all-visible small libraries necessarily repeat at the next cycle.
+Shuffle always repeats with a fresh order, including when reopening a completed
+checkpoint. Saved Repeat and Reshuffle each loop choices apply to other queue
+modes. The next shuffle moves the outgoing group away from the first visit
+when possible. Small libraries can force the same order or overlapping photos.
+Back and Forward replay actual visits across the boundary.
+
+The landscape iPad boundary tests seed a rotated Live still, an upright
+portrait and an odd final portrait. They sample cyan and blue pixels and round
+markers, verify the centered solo, then require the reversed pair after both
+a swipe and a timer advance. The manual test retraces the boundary. Native
+tests also check two full orders, failed partners, reopening with a missing
+tail, an unresponsive final request and late delivery.
 
 ## Verification
 

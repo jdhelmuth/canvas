@@ -1486,7 +1486,8 @@ final class CanvasTests: XCTestCase {
                 for gap in [CGFloat(0), 8] {
                     let pair = CaptureDateOverlayGeometry.tileFrames(imageSizes: sources, style: layout, canvasSize: canvas, spacing: gap)
                     let odd = CaptureDateOverlayGeometry.tileFrames(imageSizes: [sources[0]], style: layout, canvasSize: canvas, spacing: gap)
-                    XCTAssertEqual(odd, Array(pair.prefix(1)))
+                    XCTAssertEqual(odd.map(\.index), [0])
+                    XCTAssertEqual(odd.first?.frame, CGRect(origin: .zero, size: canvas))
                     XCTAssertEqual(pair.count, 2)
                     XCTAssertEqual(pair[0].frame.maxX, (canvas.width - gap) / 2)
                     XCTAssertEqual(pair[1].frame.minX, (canvas.width + gap) / 2)
@@ -1508,11 +1509,12 @@ final class CanvasTests: XCTestCase {
 
                                 let lone = LayoutCanvasSelectionResolver.selection(style: layout,
                                     imageSizes: [source], canvasSize: canvas)
-                                let solo = MediaFramingGeometry.plan(imageSize: source, viewportSize: tile.frame.size,
+                                let solo = MediaFramingGeometry.plan(imageSize: source, viewportSize: canvas,
                                     preferredMode: mode, selection: lone)
                                 XCTAssertEqual(solo.mode, .fitWithBorder)
                                 XCTAssertEqual(solo.cropFraction, 0)
-                                XCTAssertEqual(solo.renderedFrame.width, min(width, tile.frame.width), accuracy: 0.001)
+                                XCTAssertEqual(solo.renderedFrame.width, width, accuracy: 0.001)
+                                XCTAssertEqual(solo.renderedFrame.midX, canvas.width / 2, accuracy: 0.001)
                                 XCTAssertEqual(solo.renderedFrame.midY, canvas.height / 2, accuracy: 0.001)
                             }
                         }

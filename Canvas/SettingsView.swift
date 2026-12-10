@@ -177,11 +177,13 @@ struct SettingsView: View {
                 .accessibilityIdentifier("animate-live-photos")
             Text("When off, Live Photos stay in the slideshow as still images.")
                 .font(.footnote).foregroundStyle(.secondary)
-            Toggle("Repeat", isOn: binding(\.repeatEnabled))
-            Toggle("Reshuffle each loop", isOn: binding(\.shuffleEachLoop))
-            Text("Canvas shows every selected item once before repeating. Reshuffling changes the order only after the full set has been shown.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            if store.settings.queueMode == .shuffle {
+                Text("Shuffle plays continuously in a new order each cycle. Unavailable photos stay eligible for later cycles.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Toggle("Repeat", isOn: binding(\.repeatEnabled))
+                Toggle("Reshuffle each loop", isOn: binding(\.shuffleEachLoop))
+            }
         }
     }
 

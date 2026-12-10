@@ -105,9 +105,7 @@ struct LayoutCanvas: View {
             ZStack {
                 MediaBackdropView(
                     images: images,
-                    mode: resolvedSelection(in: proxy.size).style == .pairHorizontal && images.count == 1
-                        ? .neutral
-                        : MediaBackdropResolver.mode(imageCount: images.count, blurredBackground: blurredBackground),
+                    mode: MediaBackdropResolver.mode(imageCount: images.count, blurredBackground: blurredBackground),
                     // The legacy backgroundHex value is retained for
                     // migration compatibility, but the slideshow must not
                     // reveal a fixed blue/background treatment.
@@ -410,7 +408,7 @@ enum PairLayoutResolver {
         }
 
         guard imageSizes.indices.contains(1), orientation(for: imageSizes[1]) == target else {
-            // Keep the same left tile when no partner is available.
+            // Keep portrait fit framing for the single, full-canvas tile.
             return PairLayoutSelection(style: canvasSize.width > canvasSize.height ? .pairHorizontal : .single, indices: [0])
         }
         return PairLayoutSelection(style: expectedStyle, indices: [0, 1])

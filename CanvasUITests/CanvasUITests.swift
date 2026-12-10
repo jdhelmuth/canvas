@@ -117,9 +117,9 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(history.waitForExistence(timeout: 5))
     }
 
-    private func startCrossfade(_ extraArguments: [String] = []) -> XCUIApplication {
+    private func startCrossfade(_ extraArguments: [String] = [], orientation: UIDeviceOrientation = .portrait) -> XCUIApplication {
         continueAfterFailure = false
-        XCUIDevice.shared.orientation = .portrait
+        XCUIDevice.shared.orientation = orientation
         let app = XCUIApplication()
         app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-home", "--canvas-ui-crossfade"] + extraArguments
         app.launch()
@@ -229,6 +229,125 @@ final class CanvasUITests: XCTestCase {
         }
     }
 
+    func testSwipeWrapsCenteredFinalPortraitAndReplaysBothSidesOfBoundary() throws {
+        try exerciseShuffleBoundary(manual: true)
+    }
+
+    func testAutoplayWrapsCenteredFinalPortraitIntoFreshPair() throws {
+        try exerciseShuffleBoundary(manual: false)
+    }
+
+    private func exerciseShuffleBoundary(manual: Bool) throws {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let args = ["--canvas-ui-mixed-aspects", "--canvas-ui-shuffle-boundary"]
+            + (manual ? ["--canvas-ui-crossfade-manual"] : [])
+        let app = startCrossfade(args, orientation: .landscapeLeft)
+        let state = app.staticTexts["fixture-player-state"]
+        func settled(_ id: String) -> XCUIScreenshot {
+            let predicate = NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS ';settled=1;'", "asset=\(id);")
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: state)],
+                                        timeout: 15), .completed)
+            let shot = XCUIScreen.main.screenshot()
+            let proof = XCTAttachment(screenshot: shot)
+            proof.name = "Shuffle \(manual ? "swipe" : "timer") \(id)"
+            proof.lifetime = .keepAlways
+            add(proof)
+            return shot
+        }
+        func pair(reversed: Bool) throws {
+            let shot = settled(reversed ? "upright" : "rotated")
+            let cyan = try renderedPixel(shot, x: reversed ? 0.75 : 0.25, y: 0.62)
+            let blue = try renderedPixel(shot, x: reversed ? 0.25 : 0.75, y: 0.62)
+            XCTAssertTrue(cyan[0] < 0.1 && cyan[1] > 0.9 && cyan[2] > 0.9)
+            XCTAssertTrue(blue[0] < 0.1 && blue[1] < 0.1 && blue[2] > 0.9)
+            XCTAssertEqual(try checkVisibleCircles(shot), 2)
+        }
+        // Use the same measured, whole-slide drag as the paging tests.
+        // XCTest's generic swipe distance varies with the hit point.
+        let window = app.windows.firstMatch
+        let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.62))
+        let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.62))
+        func swipe(_ forward: Bool) {
+            (forward ? right : left).press(forDuration: 0.05, thenDragTo: forward ? left : right)
+        }
+        try pair(reversed: false)
+        if manual { swipe(true) }
+        try checkCenteredPortrait(settled("odd"))
+        if manual { swipe(true) }
+        try pair(reversed: true)
+        if manual {
+            swipe(false)
+            try checkCenteredPortrait(settled("odd"))
+            swipe(true)
+            try pair(reversed: true)
+        }
+    }
+
+    func testAutoplayHoldsOutgoingPhotoThenFadesInBothDelayedPortraits() throws {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        _ = startCrossfade(["--canvas-ui-mixed-aspects", "--canvas-ui-slow-partner"], orientation: .landscapeLeft)
+        var held = false, blended = false, paired = false
+        let deadline = Date().addingTimeInterval(12)
+        while Date() < deadline {
+            let shot = XCUIScreen.main.screenshot()
+            let left = try renderedPixel(shot, x: 0.25, y: 0.62)
+            let right = try renderedPixel(shot, x: 0.75, y: 0.62)
+            // Magenta spans both sample points until cyan and blue can
+            // replace it together. All three sources have full blue here.
+            XCTAssertGreaterThan(min(left[2], right[2]), 0.9)
+            if left[0] > 0.95 && right[0] > 0.95 { held = true }
+            if (0.12...0.88).contains(left[0]), left[1] > 0.12, abs(left[0] - right[0]) < 0.08 {
+                blended = true
+            }
+            if left[1] > 0.95 && left[0] < 0.05 && right[0] < 0.05 && right[1] < 0.05 {
+                paired = true
+                let proof = XCTAttachment(screenshot: shot)
+                proof.name = "Autoplay with delayed partner"
+                proof.lifetime = .keepAlways
+                add(proof)
+                break
+            }
+        }
+        XCTAssertTrue(held)
+        XCTAssertTrue(blended, "Expected the configured crossfade across both panes")
+        XCTAssertTrue(paired)
+    }
+
+    func testMissingPartnerCentersStillThenRepairsBothPanes() throws {
+        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-missing-partner"])
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let state = app.staticTexts["fixture-player-state"]
+        let missing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'missing=upright'"),
+                                                object: app.staticTexts["fixture-load-state"])
+        XCTAssertEqual(XCTWaiter.wait(for: [missing], timeout: 8), .completed)
+        XCTAssertTrue(state.label.contains(";group=1;"))
+        let solo = XCUIScreen.main.screenshot()
+        let proof = XCTAttachment(screenshot: solo)
+        proof.name = "Unavailable partner"
+        proof.lifetime = .keepAlways
+        add(proof)
+        try checkCenteredPortrait(solo)
+        app.buttons["Release media"].tap()
+        let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH 'asset=rotated;' AND label CONTAINS ';group=2;'"), object: state)
+        XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 40), .completed)
+        let pair = XCUIScreen.main.screenshot()
+        try checkPortraitEdges(pair, rightHalf: false, aspect: 9.0 / 16)
+        try checkPortraitEdges(pair, rightHalf: true, aspect: 3.0 / 4)
+        let left = try renderedPixel(pair, x: 0.25, y: 0.62)
+        let right = try renderedPixel(pair, x: 0.75, y: 0.62)
+        XCTAssertTrue(left[0] < 0.1 && left[1] > 0.9 && left[2] > 0.9)
+        XCTAssertTrue(right[0] < 0.1 && right[1] < 0.1 && right[2] > 0.9)
+    }
+
+    private func checkCenteredPortrait(_ shot: XCUIScreenshot) throws {
+        for x in [0.40, 0.60] {
+            let pixel = try renderedPixel(shot, x: x, y: 0.62)
+            XCTAssertTrue(pixel[0] < 0.1 && pixel[1] > 0.9 && pixel[2] > 0.9, "Expected centered cyan portrait at \(x), got \(pixel)")
+        }
+        XCTAssertEqual(try checkVisibleCircles(shot), 1)
+    }
+
     func testLandscapeMatchingPortraitsReachBothEdges() throws {
         let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-matching-portraits"])
         XCUIDevice.shared.orientation = .landscapeLeft
@@ -336,8 +455,7 @@ final class CanvasUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 2.2)
         XCTAssertTrue(state.label.contains(";group=1;"))
         let odd = XCUIScreen.main.screenshot()
-        try checkPortraitEdges(odd, rightHalf: false, aspect: 9.0 / 16)
-        XCTAssertLessThan(try renderedPixel(odd, x: 0.75, y: 0.62).max() ?? 1, 0.15)
+        try checkCenteredPortrait(odd)
         let proof = XCTAttachment(screenshot: odd)
         proof.name = "odd"
         proof.lifetime = .keepAlways
