@@ -41,8 +41,10 @@ If the remaining items fail and another photo can play, Canvas starts a
 fresh full cycle and keeps those failures eligible. It retains the visible
 frame while loading and retries when no alternative is available. Unresolved
 album selections still wait for reconciliation. The normal PhotoKit timeout
-is 60 seconds. A final pending shuffle photo or final portrait companion
-gets 12 seconds before playback can move on. Late callbacks cannot publish.
+is 60 seconds. The player waits up to 12 seconds for a final shuffle photo or
+a two-up request. After four seconds in a two-up search, subsequent requests
+get 350 ms each to find ready alternatives. Up to two timed-out downloads can
+finish populating the image cache. Late callbacks cannot publish a slide.
 
 Shuffle always repeats with a fresh order, including when reopening a completed
 checkpoint. Saved Repeat and Reshuffle each loop choices apply to other queue
@@ -50,12 +52,19 @@ modes. The next shuffle moves the outgoing group away from the first visit
 when possible. Small libraries can force the same order or overlapping photos.
 Back and Forward replay actual visits across the boundary.
 
-The landscape iPad boundary tests seed a rotated Live still, an upright
-portrait and an odd final portrait. They sample cyan and blue pixels and round
-markers, verify the centered solo, then require the reversed pair after both
-a swipe and a timer advance. The manual test retraces the boundary. Native
-tests also check two full orders, failed partners, reopening with a missing
-tail, an unresponsive final request and late delivery.
+When only one playable portrait remains, prepare a fresh full order. Seek a
+different portrait in that order, preferring one outside the visible pair.
+Publish both together. The left photo finishes the old cycle and the right
+photo starts the new one. Save the new order with just the borrowed ID seen.
+Rotation, a canceled swipe and history replay must not consume another ID.
+The optional playback log attributes the two tiles to their respective cycles.
+
+The landscape iPad boundary tests enter through Start your frame with a
+rotated Live still, an upright portrait and a third portrait. They check
+distinct cyan, blue and green pixels and round markers on both sides of a
+manual or timed boundary. One test fails the first proposed companion and
+checks its later return. Native tests cover cancellation, restart, changes
+in decoded orientation, stalled requests and late delivery.
 
 ## Verification
 

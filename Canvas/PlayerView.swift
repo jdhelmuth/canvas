@@ -116,7 +116,9 @@ struct PlayerView: View {
             .onChange(of: store.library.libraryRevision) { _, _ in Task { await model.refreshLibrary() } }
             .onChange(of: settledAuditFrameID, initial: true) { _, frameID in
                 guard let frameID, let frame = presentedFrame, let context = frame.audit else { return }
-                playbackAudit.record(frameID: frameID, mediaIDs: frame.layoutAssets.map(\.id), context: context)
+                let ids = frame.layoutAssets.map(\.id)
+                playbackAudit.record(frameID: frameID, mediaIDs: frame.carriesPreviousPortrait ? Array(ids.dropFirst()) : ids,
+                                     context: context, outgoingID: frame.asset.id, outgoingContext: frame.outgoingAudit)
             }
             .onChange(of: model.currentAsset?.id) { _, _ in scheduleHide() }
             .onChange(of: model.isPlaying) { _, playing in
@@ -381,17 +383,35 @@ struct PlayerView: View {
     private var media: some View {
         GeometryReader { proxy in
             ZStack {
-                ForEach(surfaces + (neighbor.map { [Surface(id: $0.id, frame: $0)] } ?? [])) { surface in
+                // A single from portrait device orientation may still be
+                // mounted while rotation resolves its landscape companion.
+                let visible = (surfaces + (neighbor.map { [Surface(id: $0.id, frame: $0)] } ?? []))
+                    .filter { $0.frame.fitsPortraitPairLayout(fullscreenLayout, size: proxy.size) }
+                ForEach(visible) { surface in
                     frameLayer(surface.frame, foreground: surface.id == surfaces.last?.id, in: proxy.size)
                         .onAppear { animateMountedSurface(surface.id) }
                 }
-                if surfaces.isEmpty {
+                if visible.isEmpty {
                     if let message = playbackStatusMessage {
-                        VStack(spacing: 12) { Image(systemName: "icloud.slash").font(.largeTitle); Text(message).foregroundStyle(.white.opacity(0.8)) }
-                            .padding(28).multilineTextAlignment(.center).transition(.opacity)
-                            .accessibilityIdentifier("playback-status")
+                        VStack(spacing: 16) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.largeTitle)
+                                .accessibilityHidden(true)
+                            Text(message)
+                                .font(.title3.weight(.medium))
+                                .multilineTextAlignment(.center)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(28)
+                        .frame(maxWidth: 480)
+                        .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 20))
+                        .padding()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .transition(.opacity)
+                        .accessibilityIdentifier("playback-status")
                     } else {
                         ProgressView().tint(.white)
+                            .frame(width: proxy.size.width, height: proxy.size.height)
                     }
                 }
                 legacyOverlayIfNeeded(in: proxy.size)

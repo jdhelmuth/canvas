@@ -189,7 +189,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         var value = settings
         value.layout = .automatic
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c")]
+        let items = [item("a"), item("b"), item("c"), item("d")]
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in items }, imageLoader: { _, _ in UIImage() })
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1024, height: 1366))
@@ -229,7 +229,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         var value = settings
         value.layout = .automatic
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c")]
+        let items = [item("a"), item("b"), item("c"), item("d")]
         var requests: [String] = []
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in items }, imageLoader: { item, _ in
             requests.append(item.id)
@@ -257,7 +257,7 @@ final class PlaybackReliabilityTests: XCTestCase {
     func testGatedSettingsReloadSurvivesRefreshAndDoesNotReuseImageAfterRotation() async {
         var value = settings
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c")]
+        let items = [item("a"), item("b"), item("c"), item("d")]
         let originalImage = UIImage()
         let refreshedImage = UIImage()
         var primaryImage = originalImage
@@ -296,7 +296,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         var value = settings
         value.layout = .automatic
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c")]
+        let items = [item("a"), item("b"), item("c"), item("d")]
         var companionCompletion: CheckedContinuation<UIImage?, Never>?
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in items }, imageLoader: { item, _ in
             if item.id == "b" {
@@ -371,7 +371,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         var value = settings
         value.layout = .automatic
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c"), item("d")]
+        let items = [item("a"), item("b"), item("c"), item("d"), item("e")]
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in items }, imageLoader: { _, _ in UIImage() })
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1024, height: 1366))
@@ -440,7 +440,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         var value = settings
         value.layout = .automatic
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c")]
+        let items = [item("a"), item("b"), item("c"), item("d")]
         let currentImage = UIImage()
         var primaryRequests = 0
         var firstPrimaryCompletion: CheckedContinuation<UIImage?, Never>?
@@ -488,7 +488,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         var value = settings
         value.layout = .automatic
         value.repeatEnabled = false
-        let items = [item("a"), item("b"), item("c")]
+        let items = [item("a"), item("b"), item("c"), item("d")]
         var available = false
         var requests: [String] = []
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in items }, imageLoader: { item, _ in
@@ -547,8 +547,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         await waitUntil { requests.count >= requestsBeforeRotation + items.count }
         XCTAssertEqual(Array(requests.suffix(items.count)), ["a", "b", "c"])
         XCTAssertTrue(model.isRecovering, "Reusing an old primary during rotation must not count as successful recovery")
-        XCTAssertEqual(model.displayedFrame?.id, originalFrame)
-        XCTAssertTrue(model.currentImage === originalImage)
+        XCTAssertNil(model.displayedFrame, "The previous single is invalid in two-up mode")
         XCTAssertNotNil(model.errorMessage)
         XCTAssertFalse(model.isPlaying)
 
@@ -592,19 +591,15 @@ final class PlaybackReliabilityTests: XCTestCase {
 
         model.updateCanvasSize(CGSize(width: 1366, height: 1024))
         await waitUntil { model.isRecovering }
-        XCTAssertEqual(model.currentAsset?.id, "a")
+        XCTAssertNil(model.currentAsset)
         XCTAssertEqual(model.currentIndex, 0)
         XCTAssertFalse(model.isPlaying)
         firstPendingCompletion?.resume(returning: nil)
         firstPendingCompletion = nil
 
-        XCTAssertTrue(model.previous(), "An exhausted regroup must not block manual recovery through Back")
-        await waitUntil { !model.isRecovering }
-        XCTAssertEqual(model.currentAsset?.id, "a")
         pendingAvailable = true
         XCTAssertTrue(model.next(), "Manual Next must work after the rotation load has finished unsuccessfully")
-        await waitUntil { model.currentAsset?.id == "b" }
-        XCTAssertEqual(model.currentIndex, 1)
+        await waitUntil { model.layoutAssets.map(\.id) == ["a", "b"] }
         XCTAssertFalse(model.isRecovering)
         XCTAssertFalse(model.isPlaying)
     }
@@ -635,7 +630,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         await waitUntil { companionCompletion != nil }
         guard let pendingCompanion = companionCompletion else { return }
 
-        items = [a, c, d]
+        items = [a, c, d, item("e")]
         await model.refreshLibrary()
         await waitUntil { model.layoutAssets.map(\.id) == ["a", "c"] }
         let refreshedFrame = model.displayedFrame?.id
@@ -644,7 +639,7 @@ final class PlaybackReliabilityTests: XCTestCase {
         await waitUntil { companionReturned }
         XCTAssertEqual(model.displayedFrame?.id, refreshedFrame)
         XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "c"], "A removed companion must not reappear from an old rotation request")
-        XCTAssertEqual(model.queueCount, 3)
+        XCTAssertEqual(model.queueCount, 4)
         XCTAssertTrue(model.next())
         await waitUntil { model.currentAsset?.id == "d" }
     }
@@ -1122,7 +1117,10 @@ final class FullShuffleTests: XCTestCase {
             let old = model.displayedFrame?.id
             XCTAssertTrue(model.next())
             await settle(model, after: old)
-            for asset in model.layoutAssets { XCTAssertTrue(seen.insert(asset.id).inserted) }
+            for asset in model.layoutAssets {
+                if seen.count == all.count { break } // The second tile may open the next cycle.
+                XCTAssertTrue(seen.insert(asset.id).inserted)
+            }
         }
         XCTAssertEqual(seen.count, all.count)
         XCTAssertTrue(seen.contains(try XCTUnwrap(failedID)))
@@ -1159,7 +1157,10 @@ final class FullShuffleTests: XCTestCase {
             let old = model.displayedFrame?.id
             XCTAssertTrue(model.next())
             await settle(model, after: old)
-            for asset in model.layoutAssets { XCTAssertTrue(seen.insert(asset.id).inserted) }
+            for asset in model.layoutAssets {
+                if seen.isSuperset(of: all.map(\.id)) { break } // The second tile may open the next cycle.
+                XCTAssertTrue(seen.insert(asset.id).inserted)
+            }
         }
         XCTAssertEqual(seen.intersection(Set(all.map(\.id))).count, all.count)
     }
@@ -1508,30 +1509,27 @@ final class InitialPortraitPairingTests: XCTestCase {
         XCTAssertFalse(model.next())
     }
 
-    func testSlowUnavailablePartnerShowsSoloThenRepairContinuesAtNextCandidate() async {
+    func testSlowUnavailablePartnerContinuesWithoutPublishingSolo() async {
         let assets = [item("first"), item("slow"), item("wide", width: 200, height: 100), item("last")]
         let tall = image()
         var requests: [String] = []
         let model = PlaybackViewModel(settings: settings, mediaItems: { _ in assets }, imageLoader: { item, _ in
             requests.append(item.id)
             if item.id == "slow" {
-                // Let the real four-second search budget expire during delivery.
-                try? await Task.sleep(for: .milliseconds(4100))
+                try? await Task.sleep(for: .milliseconds(80))
                 return nil
             }
             return tall
-        }, recoveryDelay: .milliseconds(100))
+        }, shuffleTailTimeout: .milliseconds(25))
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1366, height: 1024))
         await model.reload()
-        XCTAssertEqual(model.layoutAssets.map(\.id), ["first"])
-        XCTAssertEqual(requests, ["first", "slow"])
         await settle { model.layoutAssets.map(\.id) == ["first", "last"] }
         XCTAssertEqual(requests, ["first", "slow", "last"])
         XCTAssertTrue(model.currentImage === tall)
     }
 
-    func testOnePortraitHasOneTileAndNeverPairsWithItself() async {
+    func testOnePortraitExplainsUnavailableAndNeverPairsWithItself() async {
         let only = item("only")
         let tall = image()
         var loads = 0
@@ -1540,7 +1538,8 @@ final class InitialPortraitPairingTests: XCTestCase {
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1366, height: 1024))
         await model.reload()
-        XCTAssertEqual(model.layoutAssets.map(\.id), ["only"])
+        XCTAssertNil(model.displayedFrame)
+        XCTAssertTrue(model.errorMessage?.contains("two different portraits") == true)
         XCTAssertEqual(loads, 1)
         XCTAssertFalse(model.next())
     }
@@ -1578,7 +1577,7 @@ final class InitialPortraitPairingTests: XCTestCase {
     }
 
     func testConflictingDegradedThumbnailHoldsVisibleSlideUntilCurrentRendition() async {
-        let items = [item("wide", width: 200, height: 100), item("portrait")]
+        let items = [item("wide", width: 200, height: 100), item("portrait"), item("partner")]
         let wide = image(CGSize(width: 200, height: 100)), portrait = image()
         let thumbnail = image(CGSize(width: 60, height: 60))
         var finish: CheckedContinuation<UIImage?, Never>?
@@ -1586,6 +1585,7 @@ final class InitialPortraitPairingTests: XCTestCase {
         let model = PlaybackViewModel(settings: settings, mediaItems: { _ in items },
             previewImageLoader: { item, _, preview in
                 if item.id == "wide" { return wide }
+                if item.id == "partner" { return portrait }
                 preview(thumbnail)
                 return await withCheckedContinuation { finish = $0 }
             })
@@ -1671,59 +1671,52 @@ final class InitialPortraitPairingTests: XCTestCase {
         XCTAssertEqual(model.layoutAssets.map(\.id), ["portrait-a", "portrait-b"])
     }
 
-    func testSlowRepairDoesNotBlockSwipeOrAutoplayAndLateResultCannotReplaceDestination() async {
+    func testSlowPartnerHoldsCompleteSlideThenAdvancesAndRejectsLateDelivery() async {
         for manual in [true, false] {
             var value = settings
             value.photoDuration = manual ? 100 : 1
-            let items = [item("a"), item("b"), item("wide", width: 200, height: 100)]
+            let items = [item("start", width: 200, height: 100), item("a"), item("b"),
+                         item("wide", width: 200, height: 100)]
             let portrait = image(), partner = image(CGSize(width: 120, height: 200))
             let wide = image(CGSize(width: 200, height: 100))
-            var attempts = 0
             var release: CheckedContinuation<UIImage?, Never>?
+            var available = false
             let model = PlaybackViewModel(settings: value, mediaItems: { _ in items }, imageLoader: { item, _ in
                 if item.id == "a" { return portrait }
-                if item.id == "wide" { return wide }
-                attempts += 1
-                if attempts == 1 { return nil }
-                if attempts == 2 { return await withCheckedContinuation { release = $0 } }
-                return partner
-            }, recoveryDelay: .milliseconds(30))
+                if item.id != "b" { return wide }
+                if available { return partner }
+                return await withCheckedContinuation { release = $0 }
+            }, shuffleTailTimeout: .milliseconds(150))
             defer { release?.resume(returning: partner); model.stop() }
             model.updateCanvasSize(CGSize(width: 1366, height: 1024))
             await model.reload()
             let visit = model.displayedFrame?.id
-            await settle { release != nil }
+            if manual { model.prepareSwipe(1); model.finishSwipe(1) }
+            for _ in 0..<300 where release == nil { try? await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertNotNil(release)
             XCTAssertEqual(model.displayedFrame?.id, visit)
-            XCTAssertEqual(model.layoutAssets.map(\.id), ["a"])
-            if manual {
-                model.prepareSwipe(1)
-                model.finishSwipe(1)
-            }
-            for _ in 0..<300 where model.currentAsset?.id != "wide" {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-            XCTAssertEqual(model.currentAsset?.id, "wide")
+            await settle { model.currentAsset?.id == "wide" }
             XCTAssertEqual(model.displayedFrame?.gestureDirection, manual ? 1 : 0)
-            if model.isPlaying { model.togglePlaying() }
+            model.togglePlaying()
+            available = true
             release?.resume(returning: partner)
             release = nil
-            try? await Task.sleep(for: .milliseconds(50))
+            await Task.yield()
             XCTAssertTrue(model.currentImage === wide)
-            XCTAssertEqual(model.layoutAssets.map(\.id), ["wide"])
             XCTAssertTrue(model.next())
-            await settle { model.currentAsset?.id == "b" }
-            XCTAssertTrue(model.currentImage === partner, "A failed companion still gets its own turn")
+            await settle { model.layoutAssets.map(\.id) == ["a", "b"] }
+            XCTAssertTrue(model.layoutImages.last === partner)
         }
     }
 
     func testStalledMetadataDoesNotHoldAutoplayOrRelabelNextPhoto() async {
         var value = settings
         value.photoDuration = 1
-        let items = [item("a"), item("wide", width: 200, height: 100)]
+        let items = [item("a"), item("b"), item("wide", width: 200, height: 100)]
         let portrait = image(), wide = image(CGSize(width: 200, height: 100))
         var release: CheckedContinuation<(caption: String?, placeName: String?), Never>?
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in items },
-            imageLoader: { item, _ in item.id == "a" ? portrait : wide },
+            imageLoader: { item, _ in item.id == "wide" ? wide : portrait },
             overlayMetadataLoader: { item in
                 if item.id == "a" { return await withCheckedContinuation { release = $0 } }
                 return ("Wide", nil)
@@ -1743,8 +1736,8 @@ final class InitialPortraitPairingTests: XCTestCase {
         XCTAssertEqual(model.overlayCaption, "Wide")
     }
 
-    func testTemporarilyMissingCompanionRecoversWithoutSwipeOrPrimaryReload() async {
-        let items = [item("portrait-a"), item("portrait-b"), item("landscape", width: 200, height: 100)]
+    func testTemporarilyMissingCompanionRecoversWithoutPublishingPartialFrame() async {
+        let items = [item("portrait-a"), item("portrait-b")]
         let portrait = image()
         var available = false, primaryRequests = 0
         let model = PlaybackViewModel(settings: settings, mediaItems: { _ in items }, imageLoader: { item, _ in
@@ -1754,28 +1747,27 @@ final class InitialPortraitPairingTests: XCTestCase {
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1366, height: 1024))
         await model.reload()
-        XCTAssertEqual(model.layoutAssets.map(\.id), ["portrait-a"])
-        XCTAssertFalse(model.isRecovering)
+        XCTAssertNil(model.displayedFrame)
+        XCTAssertTrue(model.isRecovering)
         available = true
         await settle { model.layoutAssets.count == 2 }
         XCTAssertEqual(model.layoutAssets.map(\.id), ["portrait-a", "portrait-b"])
-        XCTAssertEqual(primaryRequests, 1, "Repair companions in place without downloading the primary again")
+        XCTAssertEqual(primaryRequests, 2)
         XCTAssertNil(model.errorMessage)
     }
     func testLateCompanionMetadataRepairsSameFrameWithoutReconnection() async {
-        var items = [item("a"), item("b", width: 200, height: 100), item("landscape", width: 200, height: 100)]
-        let portrait = image(); var primaryRequests = 0
+        var items = [item("a")]
+        let portrait = image(), wide = image(CGSize(width: 200, height: 100)); var primaryRequests = 0
         let model = PlaybackViewModel(settings: settings, mediaItems: { _ in items }, imageLoader: { item, _ in
-            if item.id == "a" { primaryRequests += 1 }; return portrait
+            if item.id == "a" { primaryRequests += 1 }; return item.id == "landscape" ? wide : portrait
         })
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1366, height: 1024))
-        await model.reload(); XCTAssertEqual(model.layoutAssets.map(\.id), ["a"])
-        items[1] = item("b")
+        await model.reload(); XCTAssertNil(model.displayedFrame)
+        items += [item("b"), item("landscape", width: 200, height: 100)]
         await model.refreshLibrary()
         XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"])
-        XCTAssertEqual(primaryRequests, 1)
-        XCTAssertTrue(model.displayedFrame?.isLayoutRefresh == true)
+        XCTAssertEqual(primaryRequests, 2)
         XCTAssertTrue(model.next()); await settle { model.currentAsset?.id == "landscape" }
         XCTAssertTrue(model.previous()); await settle { model.currentAsset?.id == "a" }
         XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"], "Swiping back must not be needed to discover this same pair")
@@ -1804,10 +1796,9 @@ final class InitialPortraitPairingTests: XCTestCase {
         }, recoveryDelay: .milliseconds(30))
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1366, height: 1024)); await model.reload()
-        XCTAssertTrue(model.displayedFrame?.preservesIncompletePair == true)
+        XCTAssertEqual(model.currentAsset?.id, "landscape")
         model.togglePlaying(); try? await Task.sleep(for: .milliseconds(80)); XCTAssertEqual(attempts, 1)
-        model.togglePlaying(); available = true
-        XCTAssertTrue(model.next()); await settle { model.currentAsset?.id == "landscape" }
+        available = true
         try? await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(model.layoutAssets.map(\.id), ["landscape"])
         XCTAssertEqual(attempts, 1)
@@ -2001,7 +1992,149 @@ final class StableNavigationTests: XCTestCase {
         }
     }
 
-    func testFailedFinalPartnerStaysEligibleAcrossWrapAndHistoryKeepsSolo() async throws {
+    func testOddTailBorrowsOnceAndPreservesEntireFreshOrderAcrossCancelRotationAndRestart() async throws {
+        let assets = interleavedItems().filter { $0.kind != .video && !$0.id.hasPrefix("wide") }
+        let images = coloredImages(assets), store = seededStore(assets)
+        var value = configuration()
+        value.layout = .automatic
+        value.filters.animateLivePhotos = false
+        let landscape = CGSize(width: 1366, height: 1024)
+        func makePlayer() -> PlaybackViewModel {
+            let player = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
+                imageLoader: { item, _ in images[item.id] }, shuffleSeed: { 73 }, cycleStore: store)
+            player.recordsPlaybackAudit = true
+            player.updateCanvasSize(landscape)
+            return player
+        }
+        let model = makePlayer()
+        defer { model.stop() }
+        await model.reload()
+        await step(model, 1)
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["c", "d"])
+        let outgoingCycle = try XCTUnwrap(store.load()?.playbackAuditID)
+        model.prepareSwipe(1)
+        await wait { model.swipeFrame != nil }
+        model.cancelSwipe()
+        XCTAssertEqual(store.load()?.pendingIDs(), ["odd"])
+        XCTAssertEqual(store.load()?.orderedIDs, assets.map(\.id))
+        await step(model, 1)
+        let pair = model.layoutAssets.map(\.id)
+        let next = try XCTUnwrap(store.load())
+        XCTAssertNotEqual(next.orderedIDs, assets.map(\.id))
+        XCTAssertEqual(Set(next.orderedIDs), Set(assets.map(\.id)))
+        let borrowed = try XCTUnwrap(next.orderedIDs.first { ["a", "b"].contains($0) })
+        XCTAssertEqual(pair, ["odd", borrowed])
+        XCTAssertEqual(Set(pair).count, 2)
+        XCTAssertEqual(next.displayedIDs, [borrowed])
+        XCTAssertEqual(model.displayedFrame?.outgoingAudit?.cycleID, outgoingCycle)
+        XCTAssertEqual(model.displayedFrame?.audit?.cycleID, next.playbackAuditID)
+        XCTAssertNotEqual(outgoingCycle, next.playbackAuditID)
+        for (id, image) in zip(pair, model.layoutImages) { XCTAssertTrue(image === images[id]) }
+        model.updateCanvasSize(CGSize(width: 1024, height: 1366))
+        await wait { model.layoutAssets.count == 1 }
+        model.updateCanvasSize(landscape)
+        await wait { model.layoutAssets.map(\.id) == pair }
+        await step(model, -1)
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["c", "d"])
+        await step(model, 1)
+        XCTAssertEqual(model.layoutAssets.map(\.id), pair)
+        XCTAssertEqual(store.load()?.pendingIDs(), next.orderedIDs.filter { $0 != borrowed })
+        model.stop()
+
+        let resumed = makePlayer()
+        defer { resumed.stop() }
+        await resumed.reload()
+        var observed = [pair.last!]
+        for index in 0..<2 {
+            if index > 0 { await step(resumed, 1) }
+            XCTAssertEqual(resumed.layoutImages.count, 2)
+            for (asset, image) in zip(resumed.layoutAssets, resumed.layoutImages) {
+                XCTAssertTrue(image === images[asset.id])
+                observed.append(asset.id)
+            }
+        }
+        XCTAssertEqual(observed, [borrowed] + next.orderedIDs.filter { $0 != borrowed })
+        XCTAssertEqual(store.load()?.pendingIDs(), [])
+    }
+
+    func testStalledOrReorientedBorrowUsesDistinctAlternativeAndRejectsLateResult() async throws {
+        for stalled in [false, true] {
+            let assets = interleavedItems().filter { $0.kind != .video && !$0.id.hasPrefix("wide") }
+            let images = coloredImages(assets), store = seededStore(assets)
+            let wide = try XCTUnwrap(coloredImages(interleavedItems())["wide"])
+            var value = configuration()
+            value.layout = .automatic
+            var testingBoundary = false
+            var rejected: String?
+            var release: CheckedContinuation<UIImage?, Never>?
+            let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets }, imageLoader: { item, _ in
+                if testingBoundary, item.id != "odd", rejected == nil {
+                    rejected = item.id
+                    if stalled { return await withCheckedContinuation { release = $0 } }
+                    return wide
+                }
+                return images[item.id]
+            }, shuffleTailTimeout: .milliseconds(60), shuffleSeed: { 73 }, cycleStore: store)
+            defer { release?.resume(returning: nil); model.stop() }
+            model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+            var groups: [[String]] = []
+            let observer = model.$displayedFrame.compactMap { $0 }.sink { groups.append($0.layoutAssets.map(\.id)) }
+            defer { observer.cancel() }
+            await model.reload()
+            await step(model, 1)
+            testingBoundary = true
+            await step(model, 1)
+            let skipped = try XCTUnwrap(rejected)
+            let pair = model.layoutAssets.map(\.id)
+            XCTAssertEqual(pair.first, "odd")
+            XCTAssertEqual(Set(pair).count, 2)
+            XCTAssertFalse(pair.contains(skipped))
+            XCTAssertTrue(groups.allSatisfy { Set($0).count == 2 })
+            XCTAssertEqual(store.load()?.displayedIDs, Set(pair.suffix(1)))
+            XCTAssertTrue(store.load()?.pendingIDs().contains(skipped) == true)
+            let visit = model.displayedFrame?.id
+            release?.resume(returning: wide)
+            release = nil
+            await Task.yield()
+            XCTAssertEqual(model.displayedFrame?.id, visit)
+            for (id, image) in zip(pair, model.layoutImages) { XCTAssertTrue(image === images[id]) }
+            await step(model, 1)
+            var remaining = Set<String>()
+            for index in 0..<2 {
+                if index > 0 { await step(model, 1) }
+                for (item, image) in zip(model.layoutAssets, model.layoutImages) {
+                    XCTAssertNotEqual(item.id, pair.last)
+                    XCTAssertTrue(remaining.insert(item.id).inserted)
+                    XCTAssertTrue(image === images[item.id])
+                }
+            }
+            XCTAssertTrue(remaining.contains(skipped))
+        }
+    }
+
+    func testNonRepeatingOddTailKeepsLastPairAndReleasesSwipe() async {
+        let assets = interleavedItems().filter { ["a", "b", "odd"].contains($0.id) }
+        let images = coloredImages(assets)
+        var value = configuration(shuffle: false)
+        value.layout = .automatic
+        value.repeatEnabled = false
+        let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets }, imageLoader: { item, _ in images[item.id] })
+        defer { model.stop() }
+        model.updateCanvasSize(CGSize(width: 1366, height: 1024))
+        await model.reload()
+        let visit = model.displayedFrame?.id
+        model.prepareSwipe(1)
+        model.finishSwipe(1)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(model.swipeFrame)
+        XCTAssertEqual(model.displayedFrame?.id, visit)
+        XCTAssertTrue(model.next())
+        await wait { !model.isPlaying }
+        XCTAssertEqual(model.displayedFrame?.id, visit)
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"])
+    }
+
+    func testFailedFinalPartnerHoldsLandscapeUntilPairRecovers() async throws {
         let assets = interleavedItems().filter { ["wide", "c", "d"].contains($0.id) }
         let store = seededStore(assets), images = coloredImages(assets)
         var available = false
@@ -2009,31 +2142,23 @@ final class StableNavigationTests: XCTestCase {
         value.layout = .automatic
         let model = PlaybackViewModel(settings: value, mediaItems: { _ in assets },
             imageLoader: { item, _ in item.id == "d" && !available ? nil : images[item.id] },
-            shuffleSeed: { 73 }, cycleStore: store)
+            recoveryDelay: .milliseconds(60), shuffleSeed: { 73 }, cycleStore: store)
         defer { model.stop() }
         model.updateCanvasSize(CGSize(width: 1366, height: 1024))
         await model.reload()
+        let held = model.displayedFrame?.id
         await step(model, 1)
-        XCTAssertEqual(model.layoutAssets.map(\.id), ["c"])
-        XCTAssertTrue(model.currentImage === images["c"])
-        XCTAssertEqual(store.load()?.pendingIDs(), ["d"])
-        model.prepareSwipe(1)
-        model.finishSwipe(1)
-        await wait { model.currentAsset?.id == "wide" }
+        XCTAssertEqual(model.displayedFrame?.id, held)
         XCTAssertTrue(model.currentImage === images["wide"])
-        XCTAssertEqual(store.load()?.displayedIDs, ["wide"])
+        XCTAssertEqual(store.load()?.pendingIDs(), ["c", "d"])
         available = true
+        await wait { model.layoutAssets.map(\.id) == ["c", "d"] }
+        XCTAssertEqual(store.load()?.pendingIDs(), [])
         await step(model, -1)
-        XCTAssertEqual(model.layoutAssets.map(\.id), ["c"])
-        XCTAssertTrue(model.currentImage === images["c"])
-        await step(model, 1)
         XCTAssertTrue(model.currentImage === images["wide"])
         await step(model, 1)
-        XCTAssertEqual(Set(model.layoutAssets.map(\.id)), ["c", "d"])
-        for (asset, image) in zip(model.layoutAssets, model.layoutImages) {
-            XCTAssertTrue(image === images[asset.id])
-        }
-        XCTAssertEqual(store.load()?.pendingIDs(), [])
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["c", "d"])
+        XCTAssertTrue(model.layoutImages.last === images["d"])
     }
 
     func testCompletedCheckpointStartsFreshWhenSameAlbumsFinishResolving() async {
@@ -2296,7 +2421,7 @@ final class StableNavigationTests: XCTestCase {
     }
 
     func testCachedPortraitAndLandscapeSurviveRapidReversalAndLateDeliveries() async {
-        let assets = items(2)
+        let assets = interleavedItems().filter { ["a", "wide", "b"].contains($0.id) }
         let loader = AssetImageLoader()
         let images = [CGSize(width: 80, height: 120), CGSize(width: 160, height: 100)].map { size in
             UIGraphicsImageRenderer(size: size).image { context in
@@ -2318,7 +2443,7 @@ final class StableNavigationTests: XCTestCase {
                 }
                 return await loader.image(forKey: item.id as NSString) {
                     requests += 1
-                    return PhotoImageResult(image: images[item.id == assets[0].id ? 0 : 1], isDegraded: false)
+                    return PhotoImageResult(image: images[item.id == assets[1].id ? 1 : 0], isDegraded: false)
                 }
             }, cycleStore: seededStore(assets))
         defer { pending?.resume(returning: nil); model.stop() }
@@ -2340,7 +2465,7 @@ final class StableNavigationTests: XCTestCase {
         XCTAssertTrue(model.currentImage === images[0])
         await step(model, 1)
         XCTAssertTrue(model.currentImage === images[1])
-        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(requests, 3)
     }
 
     func testRapidHistoricalBackForwardAndLateLoadCannotChangeDestination() async {
@@ -2493,21 +2618,21 @@ final class StableNavigationTests: XCTestCase {
         model.updateCanvasSize(landscape)
         await model.reload()
         await step(model, -1)
-        XCTAssertEqual(model.layoutAssets.map(\.id), ["odd"])
+        XCTAssertEqual(model.layoutAssets.map(\.id), ["odd", "c"])
         await step(model, 1)
         XCTAssertEqual(model.layoutAssets.map(\.id), ["a", "b"])
         model.updateCanvasSize(CGSize(width: 1024, height: 1366))
         await wait { model.layoutAssets.map(\.id) == ["a"] }
         model.updateCanvasSize(landscape)
         await wait { model.layoutAssets.map(\.id) == ["a", "b"] }
-        XCTAssertEqual(store.load()?.displayedIDs, ["a", "b", "odd"])
+        XCTAssertEqual(store.load()?.displayedIDs, ["a", "b", "odd", "c"])
         await step(model, 1)
         XCTAssertEqual(model.currentAsset?.id, "wide")
     }
 
     func testSeparatedPortraitRouteCoversEachItemOnceAndReplaysExactPairs() async {
-        let original = interleavedItems()
-        let expected = [["a", "b"], ["wide"], ["movie"], ["wide2"], ["c", "d"], ["wide3"], ["odd"]]
+        let original = Array(interleavedItems().dropLast())
+        let expected = [["a", "b"], ["wide"], ["movie"], ["wide2"], ["c", "d"], ["wide3"]]
         for shuffle in [false, true] {
             var assets = original
             var value = configuration(shuffle: shuffle)
@@ -2569,17 +2694,21 @@ final class StableNavigationTests: XCTestCase {
         var seen: Set<String> = ["a", "b", "wide"]
         for _ in 0..<assets.count where seen.count < assets.count {
             await step(resumed, 1)
-            let ids = resumed.layoutAssets.map(\.id)
+            let ids = Array(resumed.layoutAssets.map(\.id).prefix(assets.count - seen.count))
             XCTAssertTrue(seen.isDisjoint(with: ids))
             seen.formUnion(ids)
         }
         XCTAssertEqual(seen, Set(assets.map(\.id)))
+        let seam = resumed.layoutAssets.map(\.id)
+        XCTAssertEqual(seam.first, "odd")
+        XCTAssertEqual(seam.count, 2)
+        XCTAssertEqual(store.load()?.displayedIDs, Set(seam.dropFirst()))
         await step(resumed, 1)
-        XCTAssertEqual(store.load()?.displayedIDs, Set(resumed.layoutAssets.map(\.id)))
+        XCTAssertEqual(store.load()?.displayedIDs, Set(resumed.layoutAssets.map(\.id) + seam.dropFirst()))
         let wrapped = resumed.layoutAssets.map(\.id)
         XCTAssertFalse(wrapped.contains("odd"))
         await step(resumed, -1)
-        XCTAssertEqual(resumed.layoutAssets.map(\.id), ["odd"])
+        XCTAssertEqual(resumed.layoutAssets.map(\.id), seam)
         await step(resumed, 1)
         XCTAssertEqual(resumed.layoutAssets.map(\.id), wrapped)
     }
@@ -2671,17 +2800,19 @@ final class StableNavigationTests: XCTestCase {
             var covered = alreadyDisplayed
             for start in stride(from: 4, to: reconciledOrder.count, by: 2) {
                 await step(model, 1)
-                let actual = model.layoutAssets.map(\.id)
+                let pair = model.layoutAssets.map(\.id)
+                XCTAssertEqual(Set(pair).count, 2)
+                let actual = Array(pair.prefix(reconciledOrder.count - start))
                 XCTAssertEqual(actual, Array(reconciledOrder.dropFirst(start).prefix(2)))
                 XCTAssertTrue(covered.isDisjoint(with: actual), "No early repeat before every old and added photo appears")
                 covered.formUnion(actual)
-                XCTAssertEqual(store.load()?.displayedIDs, covered)
+                XCTAssertEqual(store.load()?.displayedIDs, actual.count == 2 ? covered : Set(pair.suffix(1)))
             }
             XCTAssertEqual(covered, Set(portraits.map(\.id)))
             let outgoing = Set(model.layoutAssets.map(\.id))
             await step(model, 1)
             XCTAssertTrue(outgoing.isDisjoint(with: model.layoutAssets.map(\.id)))
-            XCTAssertEqual(store.load()?.displayedIDs, Set(model.layoutAssets.map(\.id)))
+            XCTAssertEqual(store.load()?.displayedIDs, Set(model.layoutAssets.map(\.id)).union(outgoing.subtracting([reconciledOrder.last!])))
             model.stop()
         }
     }

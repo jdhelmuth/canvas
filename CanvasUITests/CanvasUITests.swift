@@ -229,18 +229,35 @@ final class CanvasUITests: XCTestCase {
         }
     }
 
-    func testSwipeWrapsCenteredFinalPortraitAndReplaysBothSidesOfBoundary() throws {
+    func testSwipePairsAcrossShuffleBoundaryAndReplaysBothSides() throws {
         try exerciseShuffleBoundary(manual: true)
     }
 
-    func testAutoplayWrapsCenteredFinalPortraitIntoFreshPair() throws {
+    func testAutoplayPairsAcrossShuffleBoundary() throws {
         try exerciseShuffleBoundary(manual: false)
     }
 
-    private func exerciseShuffleBoundary(manual: Bool) throws {
+    func testUnavailableBorrowedPortraitUsesAnotherAndRetriesInOrder() throws {
+        try exerciseShuffleBoundary(manual: true, missing: true)
+    }
+
+    private func assertPair(_ shot: XCUIScreenshot, _ left: String, _ right: String,
+                            file: StaticString = #filePath, line: UInt = #line) throws {
+        let colors: [String: [Double]] = ["rotated": [0, 1, 1], "upright": [0, 0, 1], "odd": [0, 1, 0]]
+        for (id, x) in [(left, 0.25), (right, 0.75)] {
+            let pixel = try renderedPixel(shot, x: x, y: 0.62)
+            for (actual, expected) in zip(pixel, try XCTUnwrap(colors[id])) {
+                XCTAssertEqual(actual, expected, accuracy: 0.1, "Expected \(id) at \(x), got \(pixel)", file: file, line: line)
+            }
+        }
+        XCTAssertEqual(try checkVisibleCircles(shot), 2, file: file, line: line)
+    }
+
+    private func exerciseShuffleBoundary(manual: Bool, missing: Bool = false) throws {
         defer { XCUIDevice.shared.orientation = .portrait }
         let args = ["--canvas-ui-mixed-aspects", "--canvas-ui-shuffle-boundary"]
             + (manual ? ["--canvas-ui-crossfade-manual"] : [])
+            + (missing ? ["--canvas-ui-missing-partner"] : [])
         let app = startCrossfade(args, orientation: .landscapeLeft)
         let state = app.staticTexts["fixture-player-state"]
         func settled(_ id: String) -> XCUIScreenshot {
@@ -249,18 +266,10 @@ final class CanvasUITests: XCTestCase {
                                         timeout: 15), .completed)
             let shot = XCUIScreen.main.screenshot()
             let proof = XCTAttachment(screenshot: shot)
-            proof.name = "Shuffle \(manual ? "swipe" : "timer") \(id)"
+            proof.name = "Paired \(missing ? "unavailable" : manual ? "swipe" : "timer") \(id)"
             proof.lifetime = .keepAlways
             add(proof)
             return shot
-        }
-        func pair(reversed: Bool) throws {
-            let shot = settled(reversed ? "upright" : "rotated")
-            let cyan = try renderedPixel(shot, x: reversed ? 0.75 : 0.25, y: 0.62)
-            let blue = try renderedPixel(shot, x: reversed ? 0.25 : 0.75, y: 0.62)
-            XCTAssertTrue(cyan[0] < 0.1 && cyan[1] > 0.9 && cyan[2] > 0.9)
-            XCTAssertTrue(blue[0] < 0.1 && blue[1] < 0.1 && blue[2] > 0.9)
-            XCTAssertEqual(try checkVisibleCircles(shot), 2)
         }
         // Use the same measured, whole-slide drag as the paging tests.
         // XCTest's generic swipe distance varies with the hit point.
@@ -270,16 +279,23 @@ final class CanvasUITests: XCTestCase {
         func swipe(_ forward: Bool) {
             (forward ? right : left).press(forDuration: 0.05, thenDragTo: forward ? left : right)
         }
-        try pair(reversed: false)
+        let borrowed = missing ? "rotated" : "upright"
+        let remaining = missing ? "upright" : "rotated"
+        try assertPair(settled("rotated"), "rotated", "upright")
         if manual { swipe(true) }
-        try checkCenteredPortrait(settled("odd"))
+        try assertPair(settled("odd"), "odd", borrowed)
+        if missing { XCTAssertEqual(app.staticTexts["fixture-load-state"].label, "missing=upright") }
         if manual { swipe(true) }
-        try pair(reversed: true)
+        try assertPair(settled(remaining), remaining, "odd")
         if manual {
             swipe(false)
-            try checkCenteredPortrait(settled("odd"))
+            try assertPair(settled("odd"), "odd", borrowed)
+            swipe(false)
+            try assertPair(settled("rotated"), "rotated", "upright")
             swipe(true)
-            try pair(reversed: true)
+            try assertPair(settled("odd"), "odd", borrowed)
+            swipe(true)
+            try assertPair(settled(remaining), remaining, "odd")
         }
     }
 
@@ -313,39 +329,39 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(paired)
     }
 
-    func testMissingPartnerCentersStillThenRepairsBothPanes() throws {
-        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects", "--canvas-ui-missing-partner"])
-        XCUIDevice.shared.orientation = .landscapeLeft
+    func testUnavailablePairExplainsAndRecoversWithoutPublishingSolo() throws {
         defer { XCUIDevice.shared.orientation = .portrait }
+        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects",
+                                  "--canvas-ui-missing-partner", "--canvas-ui-no-pair"], orientation: .landscapeLeft)
         let state = app.staticTexts["fixture-player-state"]
-        let missing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'missing=upright'"),
-                                                object: app.staticTexts["fixture-load-state"])
-        XCTAssertEqual(XCTWaiter.wait(for: [missing], timeout: 8), .completed)
-        XCTAssertTrue(state.label.contains(";group=1;"))
-        let solo = XCUIScreen.main.screenshot()
-        let proof = XCTAttachment(screenshot: solo)
-        proof.name = "Unavailable partner"
+        let message = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'No complete slide'")).firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 8))
+        XCTAssertTrue(state.label.contains(";firstGroup=0;"))
+        let window = app.windows.firstMatch.frame
+        XCTAssertEqual(message.frame.midX, window.midX, accuracy: 25)
+        XCTAssertEqual(message.frame.midY, window.midY, accuracy: 80)
+        let shot = XCUIScreen.main.screenshot()
+        XCTAssertGreaterThan(try renderedPixel(shot, y: 0.5).min() ?? 0, 0.10)
+        let proof = XCTAttachment(screenshot: shot)
+        proof.name = "Unavailable explanation"
         proof.lifetime = .keepAlways
         add(proof)
-        try checkCenteredPortrait(solo)
         app.buttons["Release media"].tap()
-        let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH 'asset=rotated;' AND label CONTAINS ';group=2;'"), object: state)
+        let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS ';firstGroup=2;settled=1;group=2;'"), object: state)
         XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 40), .completed)
-        let pair = XCUIScreen.main.screenshot()
-        try checkPortraitEdges(pair, rightHalf: false, aspect: 9.0 / 16)
-        try checkPortraitEdges(pair, rightHalf: true, aspect: 3.0 / 4)
-        let left = try renderedPixel(pair, x: 0.25, y: 0.62)
-        let right = try renderedPixel(pair, x: 0.75, y: 0.62)
-        XCTAssertTrue(left[0] < 0.1 && left[1] > 0.9 && left[2] > 0.9)
-        XCTAssertTrue(right[0] < 0.1 && right[1] < 0.1 && right[2] > 0.9)
+        try assertPair(XCUIScreen.main.screenshot(), "rotated", "upright")
     }
 
-    private func checkCenteredPortrait(_ shot: XCUIScreenshot) throws {
-        for x in [0.40, 0.60] {
+    func testMissingPartnerContinuesWithLandscape() throws {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = startCrossfade(["--canvas-ui-crossfade-manual", "--canvas-ui-mixed-aspects",
+                                  "--canvas-ui-missing-partner"], orientation: .landscapeLeft)
+        XCTAssertTrue(app.staticTexts["fixture-player-state"].label.hasPrefix("asset=wide;"))
+        let shot = XCUIScreen.main.screenshot()
+        for x in [0.25, 0.75] {
             let pixel = try renderedPixel(shot, x: x, y: 0.62)
-            XCTAssertTrue(pixel[0] < 0.1 && pixel[1] > 0.9 && pixel[2] > 0.9, "Expected centered cyan portrait at \(x), got \(pixel)")
+            XCTAssertTrue(pixel[0] > 0.9 && pixel[1] < 0.1 && pixel[2] > 0.9)
         }
-        XCTAssertEqual(try checkVisibleCircles(shot), 1)
     }
 
     func testLandscapeMatchingPortraitsReachBothEdges() throws {
@@ -453,9 +469,9 @@ final class CanvasUITests: XCTestCase {
         swipe(true); expect("wide2")
         swipe(true); expect("odd")
         Thread.sleep(forTimeInterval: 2.2)
-        XCTAssertTrue(state.label.contains(";group=1;"))
+        XCTAssertTrue(state.label.contains(";group=2;"))
         let odd = XCUIScreen.main.screenshot()
-        try checkCenteredPortrait(odd)
+        try assertPair(odd, "odd", "rotated")
         let proof = XCTAttachment(screenshot: odd)
         proof.name = "odd"
         proof.lifetime = .keepAlways
@@ -481,7 +497,7 @@ final class CanvasUITests: XCTestCase {
             (forward ? right : left).press(forDuration: 0.05, thenDragTo: forward ? left : right,
                 withVelocity: .slow, thenHoldForDuration: 0.5)
         }
-        drag(false); expect("odd", count: 1)
+        drag(false); expect("odd", count: 2)
         drag(true); expect("rotated", count: 2)
         drag(true); expect("wide", count: 1)
         drag(false); expect("rotated", count: 2)

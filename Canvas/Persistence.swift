@@ -578,9 +578,13 @@ final class PlaybackAuditStore: ObservableObject {
         } else { storageError = false }
     }
 
-    func record(frameID: UUID, mediaIDs: [String], context: PlaybackAuditContext) {
+    func record(frameID: UUID, mediaIDs: [String], context: PlaybackAuditContext,
+                outgoingID: String? = nil, outgoingContext: PlaybackAuditContext? = nil) {
         guard enabled, frameID != lastFrame else { return }
         lastFrame = frameID
+        if let outgoingID, let outgoingContext {
+            trail.record(tokens: [mediaToken(outgoingID)], context: outgoingContext)
+        }
         let tokens = mediaIDs.map(mediaToken)
         trail.record(tokens: tokens, context: context)
         pendingWrites += 1

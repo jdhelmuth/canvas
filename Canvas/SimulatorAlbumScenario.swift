@@ -215,7 +215,8 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     static let missingPartner = ProcessInfo.processInfo.arguments.contains("--canvas-ui-missing-partner")
     static let slowPartner = ProcessInfo.processInfo.arguments.contains("--canvas-ui-slow-partner")
     static let shuffleBoundary = ProcessInfo.processInfo.arguments.contains("--canvas-ui-shuffle-boundary")
-    private static let order = shuffleBoundary ? ["rotated", "upright", "odd"]
+    private static let order = ProcessInfo.processInfo.arguments.contains("--canvas-ui-no-pair") ? ["rotated", "upright"]
+        : shuffleBoundary ? ["rotated", "upright", "odd"]
         : slowPartner ? ["wide", "rotated", "upright"]
         : missingPartner ? ["rotated", "wide", "wide2", "upright"]
         : ["rotated", "wide", "wide2", "upright", "odd"]
@@ -239,7 +240,8 @@ final class SimulatorCrossfadeMedia: ObservableObject {
         let width = matching && id != "odd" ? 336 : mixedWidth
         let size = portrait ? CGSize(width: width, height: 480) : CGSize(width: 480, height: 320)
         let upright = UIGraphicsImageRenderer(size: size).image { context in
-            (portrait ? (id == "upright" ? UIColor.blue : .cyan) : .magenta).setFill()
+            let color: UIColor = id == "odd" ? .green : id == "upright" ? .blue : .cyan
+            (portrait ? color : .magenta).setFill()
             context.fill(CGRect(origin: .zero, size: size))
             if portrait {
                 UIColor.yellow.setFill()
@@ -274,6 +276,7 @@ final class SimulatorCrossfadeMedia: ObservableObject {
     @Published private(set) var status = "ready"
     private var mode: Mode = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-preview") ? .preview : .ready
     private var partnerUnavailable = missingPartner
+    private var uprightRequests = 0
     private var excludedID: String?
     private var colors: [String: UIColor] = [:]
     private var pending: [(UIImage, (UIImage) -> Void, CheckedContinuation<UIImage?, Never>)] = []
@@ -297,7 +300,13 @@ final class SimulatorCrossfadeMedia: ObservableObject {
         if Self.slowPartner && id == "upright" {
             try? await Task.sleep(for: .seconds(2))
         }
-        if partnerUnavailable && id == "upright" { status = "missing=upright"; return nil }
+        if id == "upright" {
+            uprightRequests += 1
+            if partnerUnavailable && (!Self.shuffleBoundary || uprightRequests == 2) {
+                status = "missing=upright"
+                return nil
+            }
+        }
         if colors[id] == nil { colors[id] = colors.count.isMultiple(of: 2) ? .cyan : .magenta }
         let image = Self.mixedAspects ? fixture(id) : UIGraphicsImageRenderer(size: CGSize(width: 320, height: 320)).image { context in
             UIColor.white.setFill(); context.fill(CGRect(x: 0, y: 0, width: 320, height: 320))
