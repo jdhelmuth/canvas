@@ -768,7 +768,7 @@ final class CanvasUITests: XCTestCase {
             app.launchArguments = ["--canvas-ui-play"]
             app.launch()
         } else {
-            let start = app.descendants(matching: .any)["start-your-frame"].firstMatch
+            let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Start your frame")).firstMatch
             XCTAssertTrue(start.waitForExistence(timeout: 5))
             start.tap()
         }
@@ -1379,9 +1379,10 @@ final class CanvasUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-minute-duration"]
         app.launch()
-        let start = app.buttons["start-your-frame"]
+        let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Start your frame")).firstMatch
         XCTAssertTrue(start.waitForExistence(timeout: 5))
-        XCTAssertTrue((start.value as? String)?.contains("1 min per photo") == true)
+        let details = [start.label, start.value as? String ?? ""].joined(separator: " ")
+        XCTAssertTrue(details.contains("1 min per photo"))
     }
 
     func testGooglePhotosConnectionAndAlbumVisibilityPersistence() {
@@ -1394,7 +1395,7 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Manage albums"].waitForExistence(timeout: 5))
         app.buttons["Manage albums"].tap()
         XCTAssertTrue(app.navigationBars["Choose albums"].waitForExistence(timeout: 3))
-        let emptyAlbumToggle = app.switches["Show albums with 0 photos"]
+        var emptyAlbumToggle: XCUIElement { app.switches["Show albums with 0 photos"] }
         XCTAssertTrue(emptyAlbumToggle.waitForExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["Included with Canvas"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["Landscapes"].exists)
@@ -1410,12 +1411,22 @@ final class CanvasUITests: XCTestCase {
         func toggleEmptyAlbums(to value: String) {
             // SwiftUI exposes both the labelled row and its native switch.
             // The row's center is not the switch's tappable control on iPad.
-            let control = emptyAlbumToggle.descendants(matching: .switch).firstMatch
+            // A reloaded List may vend a zero-sized descendant while the
+            // actual control is being attached. Avoid querying its hit point.
+            func renderedSwitch() -> XCUIElement? {
+                let nested = emptyAlbumToggle.descendants(matching: .switch).firstMatch
+                for control in [nested, emptyAlbumToggle] where control.exists {
+                    let frame = control.frame
+                    if !frame.isEmpty, frame.minX.isFinite, frame.minY.isFinite,
+                       control.isEnabled, control.isHittable { return control }
+                }
+                return nil
+            }
             let ready = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "hittable == true AND enabled == true"),
-                object: control
+                predicate: NSPredicate { _, _ in renderedSwitch() != nil }, object: nil
             )
-            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+            guard let control = renderedSwitch() else { return XCTFail("Missing visible album switch") }
             control.tap()
             expectEmptyAlbums(value)
         }

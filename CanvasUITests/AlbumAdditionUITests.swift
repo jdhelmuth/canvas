@@ -1,6 +1,17 @@
 import XCTest
 
 final class AlbumAdditionUITests: XCTestCase {
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        continueAfterFailure = false
+        // An interrupted cleanup must be retried using the saved receipt.
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let stale = springboard.alerts.matching(NSPredicate(
+            format: "label CONTAINS[c] 'Canvas Slideshow' AND label CONTAINS[c] 'delete'"
+        )).buttons["Don’t Allow"]
+        if stale.exists { stale.tap() }
+    }
+
     private func wait(_ condition: @escaping () -> Bool, timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)], timeout: timeout), .completed, file: file, line: line)
     }
@@ -12,24 +23,29 @@ final class AlbumAdditionUITests: XCTestCase {
         }, uniquingKeysWith: { first, _ in first })
     }
     private func clean(_ app: XCUIApplication) {
-        app.buttons["fixture-cleanup"].tap()
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let deadline = Date().addingTimeInterval(15)
+        app.buttons["fixture-cleanup"].tap()
+        // PhotoKit can confirm the album and its synthetic assets separately.
+        // Querying the occluded app between prompts blocks XCTest until timeout.
+        let deadline = Date().addingTimeInterval(60)
+        let confirmation = springboard.alerts.buttons.matching(
+            NSPredicate(format: "label IN %@", ["Delete", "Allow"])
+        ).firstMatch
+        var awaitingNextPrompt = false
         while Date() < deadline {
-            // Query the system alert before querying the occluded app. Asking
-            // XCTest for the app tree behind a second Photos alert can block.
-            if springboard.alerts.buttons["Delete"].exists { springboard.alerts.buttons["Delete"].tap() }
-            else if springboard.alerts.buttons["Allow"].exists { springboard.alerts.buttons["Allow"].tap() }
-            else if app.staticTexts["fixture-status"].label == "Cleaned" { break }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            if confirmation.waitForExistence(timeout: awaitingNextPrompt ? 8 : 1) {
+                confirmation.tap()
+                awaitingNextPrompt = true
+                continue
+            }
+            awaitingNextPrompt = false
+            let status = app.staticTexts["fixture-status"].label
+            if status == "Cleaned" || status.hasPrefix("Cleanup failed") { break }
         }
         XCTAssertEqual(app.staticTexts["fixture-status"].label, "Cleaned")
     }
     func testRealAlbumBatchAdditionPreservesRunningPlayerThroughGapForegroundAndRestart() {
-        continueAfterFailure = false
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        // A stopped prior fixture run may have left a system confirmation.
-        if springboard.alerts.buttons["Don’t Allow"].exists { springboard.alerts.buttons["Don’t Allow"].tap() }
         let app = XCUIApplication()
         app.launchArguments = ["--canvas-simulator-cleanup"]
         app.launch()
@@ -70,7 +86,6 @@ final class AlbumAdditionUITests: XCTestCase {
         XCTAssertTrue(springboard.wait(for: .runningForeground, timeout: 5))
     }
     func testCheckingThenSettledGapStaysSilentAndAutomaticallyReconnectsExactAlbum() {
-        continueAfterFailure = true
         let app = XCUIApplication()
         app.launchArguments = ["--canvas-simulator-cleanup"]
         app.launch()
@@ -112,7 +127,6 @@ final class AlbumAdditionUITests: XCTestCase {
     }
 
     func testFirstPortraitRenderPairsDelayedMetadataWithoutSwipe() {
-        continueAfterFailure = true
         let app = XCUIApplication()
         app.launchArguments = ["--canvas-simulator-cleanup"]
         app.launch(); XCTAssertTrue(app.buttons["fixture-cleanup"].waitForExistence(timeout: 10)); clean(app)
