@@ -258,16 +258,9 @@ struct PlayerView: View {
             // also toggle away the control layer before its action completes.
             ZStack {
                 Color.black.ignoresSafeArea()
-                if isWeatherFramePreview {
-                    weatherFramePreview
-                } else if !powerAllowsPlayback {
-                    VStack(spacing: 14) { Image(systemName: "bolt.fill").font(.largeTitle); Text("Canvas is waiting for power") .font(.headline); Text("Charging-only mode or the low-battery limit is enabled in Power & Display.").font(.subheadline).foregroundStyle(.white.opacity(0.65)) }.foregroundStyle(.white.opacity(0.85)).padding(28).multilineTextAlignment(.center)
-                } else if !store.settings.schedules.isEmpty && !scheduleMonitor.isPlaybackAllowed {
-                    if store.settings.schedules.contains(where: \.blackSleepScreen) {
-                        Color.black.ignoresSafeArea()
-                    } else {
-                        VStack(spacing: 14) { Image(systemName: "moon.stars.fill").font(.largeTitle); Text("Canvas is resting until the next schedule").font(.headline); Text("You can close this frame or adjust Schedules in Settings.").font(.subheadline).foregroundStyle(.white.opacity(0.65)) }.foregroundStyle(.white.opacity(0.85)).padding(28).multilineTextAlignment(.center)
-                    }
+                if isWeatherFramePreview || !powerAllowsPlayback ||
+                    (!store.settings.schedules.isEmpty && !scheduleMonitor.isPlaybackAllowed) {
+                    inactiveFrame
                 } else { nightDimmedMedia }
             }
             .contentShape(Rectangle())
@@ -459,6 +452,26 @@ struct PlayerView: View {
 #else
         false
 #endif
+    }
+
+    // These states bypass media, but must still let people reveal Close and Settings.
+    private var inactiveFrame: some View {
+        ZStack {
+            Color.clear
+            if isWeatherFramePreview {
+                weatherFramePreview
+            } else if !powerAllowsPlayback {
+                VStack(spacing: 14) { Image(systemName: "bolt.fill").font(.largeTitle); Text("Canvas is waiting for power") .font(.headline); Text("Charging-only mode or the low-battery limit is enabled in Power & Display.").font(.subheadline).foregroundStyle(.white.opacity(0.65)) }.foregroundStyle(.white.opacity(0.85)).padding(28).multilineTextAlignment(.center)
+            } else if !store.settings.schedules.isEmpty && !scheduleMonitor.isPlaybackAllowed {
+                if store.settings.schedules.contains(where: \.blackSleepScreen) {
+                    Color.black.ignoresSafeArea()
+                } else {
+                    VStack(spacing: 14) { Image(systemName: "moon.stars.fill").font(.largeTitle); Text("Canvas is resting until the next schedule").font(.headline); Text("You can close this frame or adjust Schedules in Settings.").font(.subheadline).foregroundStyle(.white.opacity(0.65)) }.foregroundStyle(.white.opacity(0.85)).padding(28).multilineTextAlignment(.center)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { toggleControls() }
     }
 
     private var weatherFramePreview: some View {
@@ -1242,13 +1255,15 @@ struct PlayerView: View {
                       frame.layoutAssets.indices.contains(tile.index) else { return }
                 perform(.favorite, on: frame.layoutAssets[tile.index])
             }
-            .exclusively(before: TapGesture(count: 1).onEnded {
-                if !isLocked && !isEditingLayout && choosing == nil {
-                    controlsVisible.toggle()
-                    scheduleHide()
-                }
-            })
+            .exclusively(before: TapGesture(count: 1).onEnded { toggleControls() })
     }
+
+    private func toggleControls() {
+        guard !isLocked, !isEditingLayout, choosing == nil else { return }
+        controlsVisible.toggle()
+        scheduleHide()
+    }
+
     private var swipeGesture: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($dragging) { _, active, _ in active = true }

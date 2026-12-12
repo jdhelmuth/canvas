@@ -14,6 +14,28 @@ final class CanvasUITests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    private func tapSwitch(_ row: XCUIElement) {
+        // SwiftUI exposes both the labelled row and its native switch.
+        // The row's center is not the switch's tappable control on iPad.
+        // A reloaded List may vend a zero-sized descendant while the
+        // actual control is being attached. Avoid querying its hit point.
+        func renderedSwitch() -> XCUIElement? {
+            let nested = row.descendants(matching: .switch).firstMatch
+            for control in [nested, row] where control.exists {
+                let frame = control.frame
+                if !frame.isEmpty, frame.minX.isFinite, frame.minY.isFinite,
+                   control.isEnabled, control.isHittable { return control }
+            }
+            return nil
+        }
+        let ready = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in renderedSwitch() != nil }, object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+        guard let control = renderedSwitch() else { return XCTFail("Missing visible switch") }
+        control.tap()
+    }
+
     func testStartSlideshowKeepsPhotoIdentityThroughBackForwardAndForeground() {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
@@ -90,8 +112,9 @@ final class CanvasUITests: XCTestCase {
         let toggle = app.switches["record-playback-log"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         XCTAssertEqual(toggle.value as? String, "0")
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-        XCTAssertEqual(toggle.value as? String, "1", "Recording must actually turn on")
+        tapSwitch(toggle)
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: toggle)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed, "Recording must actually turn on")
         app.navigationBars["Playback log"].buttons["Done"].tap()
         let fixture = app.staticTexts["fixture-player-state"]
         func media() -> String { String(fixture.label.split(separator: ";").first ?? "") }
@@ -1409,25 +1432,7 @@ final class CanvasUITests: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [expected], timeout: 5), .completed)
         }
         func toggleEmptyAlbums(to value: String) {
-            // SwiftUI exposes both the labelled row and its native switch.
-            // The row's center is not the switch's tappable control on iPad.
-            // A reloaded List may vend a zero-sized descendant while the
-            // actual control is being attached. Avoid querying its hit point.
-            func renderedSwitch() -> XCUIElement? {
-                let nested = emptyAlbumToggle.descendants(matching: .switch).firstMatch
-                for control in [nested, emptyAlbumToggle] where control.exists {
-                    let frame = control.frame
-                    if !frame.isEmpty, frame.minX.isFinite, frame.minY.isFinite,
-                       control.isEnabled, control.isHittable { return control }
-                }
-                return nil
-            }
-            let ready = XCTNSPredicateExpectation(
-                predicate: NSPredicate { _, _ in renderedSwitch() != nil }, object: nil
-            )
-            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
-            guard let control = renderedSwitch() else { return XCTFail("Missing visible album switch") }
-            control.tap()
+            tapSwitch(emptyAlbumToggle)
             expectEmptyAlbums(value)
         }
         XCTAssertEqual(emptyAlbumToggle.value as? String, "0")
