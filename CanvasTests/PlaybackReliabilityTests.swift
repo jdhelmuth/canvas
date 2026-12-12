@@ -41,16 +41,16 @@ final class PlaybackReliabilityTests: XCTestCase {
     }
 
     func testOverlappingFadesKeepIndependentClocksAndRetireOnlyAtFullOpacity() {
-        let first = FrameFade(start: 100, duration: 2)
-        let next = FrameFade(start: 101, duration: 2)
-        XCTAssertEqual(first.opacity(at: 99), 0)
-        XCTAssertEqual(first.opacity(at: 101), 0.5)
-        XCTAssertEqual(next.opacity(at: 101), 0)
-        XCTAssertLessThan(first.opacity(at: 101.999), 1)
-        XCTAssertEqual(first.opacity(at: 102), 1)
-        XCTAssertEqual(next.opacity(at: 102), 0.5)
-        XCTAssertEqual(next.opacity(at: 104), 1)
-        XCTAssertEqual(FrameFade(start: 100, duration: 0).opacity(at: 100), 1)
+        let first = FrameTiming(start: 100, duration: 2)
+        let next = FrameTiming(start: 101, duration: 2)
+        XCTAssertEqual(first.fraction(at: 99), 0)
+        XCTAssertEqual(first.fraction(at: 101), 0.5)
+        XCTAssertEqual(next.fraction(at: 101), 0)
+        XCTAssertLessThan(first.fraction(at: 101.999), 1)
+        XCTAssertEqual(first.fraction(at: 102), 1)
+        XCTAssertEqual(next.fraction(at: 102), 0.5)
+        XCTAssertEqual(next.fraction(at: 104), 1)
+        XCTAssertEqual(FrameTiming(start: 100, duration: 0).fraction(at: 100), 1)
     }
 
     func testHideBridgesCompleteFramesOnlyWhileOriginalRemainsReadable() async {

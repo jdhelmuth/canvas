@@ -31,12 +31,21 @@ struct PlayerView: View {
     private struct Surface: Identifiable {
         var id = UUID()
         var frame: PlaybackViewModel.DisplayedFrame
-        var fade: FrameFade?
+        var fade: FrameTiming?
     }
     @State private var surfaces: [Surface] = []
     private var presentedFrame: PlaybackViewModel.DisplayedFrame? { surfaces.last?.frame }
     @State private var activeTransitionStyle: TransitionStyle = .cut
-    @State private var transitionProgress: CGFloat = 1
+    private struct SlideMotion {
+        let destination: UUID
+        let timing: FrameTiming
+        let initial: CGFloat
+
+        func progress(at time: CFTimeInterval) -> CGFloat {
+            initial + (1 - initial) * timing.fraction(at: time)
+        }
+    }
+    @State private var slideMotion: SlideMotion?
 
     @State private var layoutDraft: OverlayLayouts?
     @State private var selectedOverlay: OverlayBlock = .clock
@@ -469,12 +478,23 @@ struct PlayerView: View {
                 // mounted while rotation resolves its landscape companion.
                 let visible = (surfaces + (neighbor.map { [Surface(id: $0.id, frame: $0)] } ?? []))
                     .filter { $0.frame.fitsPortraitPairLayout(fullscreenLayout, size: proxy.size) }
-                ForEach(visible) { surface in
-                    frameLayer(surface.frame, foreground: surface.id == surfaces.last?.id, in: proxy.size)
-                        .modifier(FrameFadeModifier(fade: surface.fade) {
-                            finishFade(surface.id)
-                        })
-                        .onAppear { animateMountedSurface(surface.id) }
+                // Both edges use the very same display tick. The outgoing
+                // slide stays mounted until the incoming one fills the viewport.
+                TimelineView(.animation(paused: slideMotion == nil)) { _ in
+                    let progress = slideMotion?.progress(at: CACurrentMediaTime()) ?? 1
+                    ZStack {
+                        ForEach(visible) { surface in
+                            frameLayer(surface.frame, foreground: surface.id == surfaces.last?.id,
+                                       progress: progress, in: proxy.size)
+                                .modifier(FrameFadeModifier(fade: surface.fade) {
+                                    finishFade(surface.id)
+                                })
+                        }
+                    }
+                    .onChange(of: progress >= 1 ? slideMotion?.destination : nil, initial: true) { _, id in
+                        guard let id, slideMotion?.destination == id, surfaces.last?.id == id else { return }
+                        finishFrameTransition()
+                    }
                 }
                 if visible.isEmpty {
                     if let message = playbackStatusMessage {
@@ -557,6 +577,7 @@ struct PlayerView: View {
     private func frameLayer(
         _ frame: PlaybackViewModel.DisplayedFrame,
         foreground: Bool,
+        progress: CGFloat,
         in size: CGSize
     ) -> some View {
         let direction = neighbor?.gestureDirection ?? 0
@@ -565,7 +586,7 @@ struct PlayerView: View {
         let visualState = CanvasFrameTransitionGeometry.state(
             style: paging ? (direction > 0 ? .slideLeft : .slideRight) : activeTransitionStyle,
             role: incoming ? .incoming : .outgoing,
-            progress: paging ? SwipeNavigation.progress(translation: dragX, direction: direction, width: size.width) : transitionProgress,
+            progress: paging ? SwipeNavigation.progress(translation: dragX, direction: direction, width: size.width) : progress,
             canvasSize: size
         )
         return frameSurface(
@@ -764,13 +785,14 @@ struct PlayerView: View {
         if style == .crossfade {
             // A fade belongs to its visit, including when another slide starts
             // before it finishes. The shared gesture progress stays settled.
-            transitionProgress = 1
+            slideMotion = nil
             let duration = PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
-            let fade = FrameFade(start: CACurrentMediaTime(), duration: duration)
+            let fade = FrameTiming(start: CACurrentMediaTime(), duration: duration)
             surfaces.append(Surface(frame: frame, fade: fade))
         } else {
-            transitionProgress = style == .cut ? 1 : 0
-            surfaces.append(Surface(frame: frame))
+            let destination = Surface(frame: frame)
+            surfaces.append(destination)
+            beginMotion(to: destination, from: 0)
         }
     }
 
@@ -782,31 +804,26 @@ struct PlayerView: View {
         surfaces.removeFirst(index)
     }
 
-    private func animateMountedSurface(_ id: UUID, continuingDrag: Bool = false) {
-        guard surfaces.last?.id == id, continuingDrag || transitionProgress == 0 else { return }
+    private func beginMotion(to destination: Surface, from initial: CGFloat) {
+        guard activeTransitionStyle != .cut else { slideMotion = nil; return }
         var duration = PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
-        if surfaces.last?.frame.gestureDirection != 0 && !reduceMotion {
+        if destination.frame.gestureDirection != 0 && !reduceMotion {
             duration = 0.26
 #if DEBUG && targetEnvironment(simulator)
             // Give screenshot-based UI tests time to sample a delayed release.
             if ProcessInfo.processInfo.arguments.contains("--canvas-ui-slow-fade") { duration = 2 }
 #endif
         }
-        withAnimation(.easeInOut(duration: duration), completionCriteria: .removed) {
-            transitionProgress = 1
-        } completion: {
-            // Only retire surfaces behind this completed visit. A newer swipe
-            // (even back to the same asset) must keep its own animation.
-            guard let index = surfaces.firstIndex(where: { $0.id == id }), index > 0 else { return }
-            surfaces.removeFirst(index)
-        }
+        slideMotion = SlideMotion(destination: destination.id,
+                                  timing: FrameTiming(start: CACurrentMediaTime(), duration: duration),
+                                  initial: initial)
     }
 
     private func finishFrameTransition() {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            transitionProgress = 1
+            slideMotion = nil
             if var last = surfaces.last {
                 last.fade = nil
                 surfaces = [last]
@@ -1282,9 +1299,10 @@ struct PlayerView: View {
             // Promote the mounted neighbor in place. Both full viewports
             // continue from the finger's last position with identical timing.
             activeTransitionStyle = direction > 0 ? .slideLeft : .slideRight
-            surfaces.append(Surface(id: prepared.id, frame: prepared))
-            transitionProgress = SwipeNavigation.progress(translation: dragX, direction: direction, width: pageWidth)
-            animateMountedSurface(prepared.id, continuingDrag: true)
+            let destination = Surface(id: prepared.id, frame: prepared)
+            surfaces.append(destination)
+            beginMotion(to: destination, from: SwipeNavigation.progress(
+                translation: dragX, direction: direction, width: pageWidth))
         }
         resetDrag()
     }
@@ -1462,11 +1480,11 @@ struct PlayerView: View {
 /// Rendering and retirement use the same monotonic clock. A SwiftUI
 /// animation completion issued while mounting a layer can run before its
 /// first opaque frame. Driving just this layer keeps its backing visible.
-struct FrameFade {
+struct FrameTiming {
     let start: CFTimeInterval
     let duration: TimeInterval
 
-    func opacity(at time: CFTimeInterval) -> Double {
+    func fraction(at time: CFTimeInterval) -> Double {
         guard duration > 0 else { return 1 }
         let t = min(1, max(0, (time - start) / duration))
         return t * t * (3 - 2 * t)
@@ -1474,7 +1492,7 @@ struct FrameFade {
 }
 
 private struct FrameFadeModifier: ViewModifier {
-    let fade: FrameFade?
+    let fade: FrameTiming?
     let completed: () -> Void
 
     func body(content: Content) -> some View {
@@ -1484,7 +1502,7 @@ private struct FrameFadeModifier: ViewModifier {
         content.mask {
             if let fade {
                 TimelineView(.animation) { _ in
-                    let opacity = fade.opacity(at: CACurrentMediaTime())
+                    let opacity = fade.fraction(at: CACurrentMediaTime())
                     Rectangle()
                         .fill(.white.opacity(opacity))
                         .onChange(of: opacity == 1, initial: true) { _, opaque in

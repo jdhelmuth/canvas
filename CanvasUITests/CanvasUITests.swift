@@ -843,7 +843,7 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(selectAlbums.isHittable)
         selectAlbums.tap()
         XCTAssertTrue(app.navigationBars["Choose albums"].waitForExistence(timeout: 5))
-        app.staticTexts["Landscapes"].tap()
+        app.buttons["album-choice-bundled:landscapes"].tap()
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["Start your frame"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.switches["onboarding-include-screenshots"].exists)
