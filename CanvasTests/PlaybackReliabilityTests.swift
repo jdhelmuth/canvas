@@ -40,6 +40,27 @@ final class PlaybackReliabilityTests: XCTestCase {
         XCTAssertNil(PlaybackStatusPresentation.message(hasFrame: false, selectionWarning: nil, mediaError: nil))
     }
 
+    func testHideBridgesCompleteFramesOnlyWhileOriginalRemainsReadable() async {
+        for revoked in [false, true] {
+            let items = [item("a"), item("b")]
+            var lostAccess = false
+            let model = PlaybackViewModel(settings: settings, mediaItems: { value in
+                items.filter { !(lostAccess && $0.id == "a") && !value.filters.excludedAssetIDs.contains($0.id) }
+            }, imageLoader: { _, _ in UIImage() })
+            await model.reload()
+            XCTAssertEqual(model.currentAsset?.id, "a")
+            var frames: [String?] = []
+            let observer = model.$displayedFrame.sink { frames.append($0?.asset.id) }
+            var updated = settings
+            updated.filters.excludedAssetIDs.insert("a")
+            lostAccess = revoked
+            await model.updateSettings(updated)
+            XCTAssertEqual(frames, revoked ? ["a", nil, "b"] : ["a", "b"])
+            observer.cancel()
+            model.stop()
+        }
+    }
+
     func testUnavailablePrimaryImagesAreSkippedToNextPlayableItem() async {
         let items = [item("missing-a"), item("missing-b"), item("good")]
         var requests: [String] = []

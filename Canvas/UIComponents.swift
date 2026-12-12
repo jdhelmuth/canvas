@@ -829,7 +829,7 @@ struct ArcShape: Shape {
 
 struct PrimaryCanvasButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.headline).foregroundStyle(.white).padding(.horizontal, 20).padding(.vertical, 13).background(LinearGradient(colors: [.orange, .pink], startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule()).opacity(configuration.isPressed ? 0.78 : 1)
+        configuration.label.font(.headline).foregroundStyle(.white).padding(.horizontal, 20).padding(.vertical, 13).background(CanvasStyle.primaryFill, in: Capsule()).opacity(configuration.isPressed ? 0.78 : 1)
     }
 }
 struct SecondaryCanvasButtonStyle: ButtonStyle {
@@ -853,4 +853,11 @@ extension Color {
         var number: UInt64 = 0; Scanner(string: value).scanHexInt64(&number)
         self.init(.sRGB, red: Double((number >> 16) & 0xff) / 255, green: Double((number >> 8) & 0xff) / 255, blue: Double(number & 0xff), opacity: 1)
     }
+}
+
+enum CanvasStyle {
+    static let primaryFill = Color(red: 0.64, green: 0.17, blue: 0.245)
+    static let contentWidth: CGFloat = 720
+    static let radius: CGFloat = 22
+    static let gutter: CGFloat = 20
 }

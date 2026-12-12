@@ -126,7 +126,7 @@ enum BundledPhotoLibrary {
                     filename: photo.filename,
                     isFavorite: false,
                     pixelWidth: size.width,
-                    pixelHeight: size.height,
+                    pixelHeight: artworkHeight(filename: photo.filename, height: size.height),
                     albumTitle: catalog.title,
                     appleAsset: nil,
                     localURL: url,
@@ -136,6 +136,27 @@ enum BundledPhotoLibrary {
                 return filters.accepts(item.descriptor) ? item : nil
             }
         }
+    }
+
+    // The original NPS and ISS files have an identification band outside
+    // the photograph. Use the measured photographic bounds for both metadata
+    // and decoded pixels. Preserve attribution, IDs and all user image pixels.
+    static func artworkHeight(filename: String, height: Int) -> Int {
+        let fraction: Double
+        switch filename {
+        case "independence-hall.jpg": fraction = 2100.0 / 2200
+        case "chicago-night.jpg": fraction = 1452.0 / 1497
+        case "montreal-night.jpg": fraction = 1460.0 / 1505
+        default: return height
+        }
+        return Int(Double(height) * fraction)
+    }
+
+    static func artwork(_ image: CGImage, for item: CanvasMediaItem) -> CGImage {
+        guard item.source == .bundled, item.libraryID == cityscapesAlbumID else { return image }
+        let height = artworkHeight(filename: item.filename, height: image.height)
+        guard height > 0, height < image.height else { return image }
+        return image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: height)) ?? image
     }
 
     private static func pixelSize(at url: URL) -> (width: Int, height: Int) {

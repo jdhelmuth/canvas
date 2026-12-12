@@ -16,6 +16,7 @@ struct PlayerView: View {
     @GestureState private var gestureZoom: CGFloat = InteractivePhotoZoomPolicy.restingScale
     @State private var hideTask: Task<Void, Never>?
     @State private var isLocked = false
+    @State private var modelLockSetting = false
     @State private var showDetails = false
     @State private var confirmClearPlaybackLog = false
     @State private var playbackInventory: PlaybackAuditInventory?
@@ -43,6 +44,18 @@ struct PlayerView: View {
     @State private var fixtureFirstGroupCount = 0
 #endif
     @State private var itemActionMessage: String?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+    @State private var choosing: TileAction?
+    @State private var pendingHide: String?
+    @State private var mediaSize = CGSize.zero
+    @State private var showRecoveryAlbums = false
+    @State private var showRecoverySettings = false
+    private enum TileAction { case exclude, favorite }
+    private var requiresVisibleControls: Bool { voiceOver || switchControl || !model.isPlaying }
+    private var canFavorite: Bool {
+        presentedFrame?.layoutAssets.contains { $0.source == .applePhotos } == true
+    }
     private var isEditingLayout: Bool { layoutDraft != nil }
 
     private var playbackStatusMessage: String? {
@@ -98,7 +111,9 @@ struct PlayerView: View {
             // widths keep controls out of the status region and home indicator.
             .canvasPlaybackSystemChrome()
             .sheet(isPresented: $showDetails) { detailsSheet }
-            .alert("Photos access needed", isPresented: isItemActionAlertPresented) {
+            .sheet(isPresented: $showRecoveryAlbums) { AlbumPickerView(isOnboarding: false) }
+            .sheet(isPresented: $showRecoverySettings) { SettingsView() }
+            .alert("Favorite unavailable", isPresented: isItemActionAlertPresented) {
                 Button("OK", role: .cancel) { itemActionMessage = nil }
             } message: {
                 Text(itemActionMessage ?? "")
@@ -121,6 +136,12 @@ struct PlayerView: View {
                                      context: context, outgoingID: frame.asset.id, outgoingContext: frame.outgoingAudit)
             }
             .onChange(of: model.currentAsset?.id) { _, _ in scheduleHide() }
+            .onChange(of: requiresVisibleControls) { _, required in
+                if required { controlsVisible = true }
+                scheduleHide()
+            }
+            .onChange(of: controlsVisible, initial: true) { _, visible in model.showsProgress = visible && !isLocked }
+            .onChange(of: isLocked) { _, locked in model.showsProgress = controlsVisible && !locked }
             .onChange(of: model.isPlaying) { _, playing in
                 store.audio.setPlaybackAllowed(playbackGateAllows && playing)
                 if playing { store.audio.start() } else { store.audio.pause() }
@@ -138,7 +159,7 @@ struct PlayerView: View {
                     if model.queueCount == 0 && !hidesControlsForStoreCapture && !isWeatherFramePreview { closePlayer() }
                 }
                 store.audio.update(updated)
-                isLocked = updated.lockControls
+                if updated.lockControls != modelLockSetting { isLocked = updated.lockControls; modelLockSetting = updated.lockControls }
                 updateNightDimmingSchedule(settings: updated)
                 scheduleHide()
             }
@@ -189,6 +210,7 @@ struct PlayerView: View {
 #endif
                 guard !Task.isCancelled else { return }
                 isLocked = store.settings.lockControls
+                modelLockSetting = isLocked
                 scheduleMonitor.start(rules: store.settings.schedules)
                 updateNightDimmingSchedule()
                 model.recordsPlaybackAudit = playbackAudit.enabled
@@ -201,6 +223,7 @@ struct PlayerView: View {
                 scheduleHide()
             }
             .onDisappear {
+                commitExclusion()
                 playbackAudit.flush()
                 model.stop()
                 scheduleMonitor.stop()
@@ -238,14 +261,13 @@ struct PlayerView: View {
                 } else { nightDimmedMedia }
             }
             .contentShape(Rectangle())
-            .simultaneousGesture(tapGesture)
             .simultaneousGesture(swipeGesture)
             .onChange(of: dragging) { _, active in
                 // System cancellation resets GestureState without calling onEnded.
                 if !active && trackingSwipe { endDrag(direction: nil) }
             }
             .simultaneousGesture(magnifyGesture)
-            .onLongPressGesture(minimumDuration: 0.55) { if !isEditingLayout { if isLocked { isLocked = false } else { showDetails = true } } }
+            .onLongPressGesture(minimumDuration: 0.55) { if !isEditingLayout { if isLocked { unlock() } else { showDetails = true } } }
             GeometryReader { proxy in
                 let canvasSize = CGSize(width: min(proxy.size.width, layoutPreviewWidth ?? proxy.size.width), height: proxy.size.height)
                 let portrait = canvasSize.height > canvasSize.width
@@ -257,9 +279,23 @@ struct PlayerView: View {
                 }
                 if isEditingLayout { layoutEditorToolbar(portrait: portrait) }
             }
-            if controlsVisible && !isLocked && !isEditingLayout { controls }
+            if controlsVisible && !isLocked && !isEditingLayout && choosing == nil { controls }
             if isLocked { lockBadge }
-            if !isLocked && !isEditingLayout { keyboardShortcuts }
+            if !isLocked && !isEditingLayout && choosing == nil { keyboardShortcuts }
+            if let choosing { tileChooser(choosing) }
+            if let pendingHide, choosing == nil {
+                HStack(spacing: 20) {
+                    Text("Hidden from Canvas").foregroundStyle(.white)
+                    Button("Undo") { self.pendingHide = nil }
+                        .font(.headline).foregroundStyle(.white).underline().frame(minHeight: 44)
+                }
+                .padding(.horizontal, 20).background(.black.opacity(0.85), in: Capsule())
+                .task(id: pendingHide) {
+                    try? await Task.sleep(for: .seconds(voiceOver || switchControl ? 12 : 5))
+                    guard !Task.isCancelled, self.pendingHide == pendingHide else { return }
+                    commitExclusion()
+                }
+            }
         }
     }
 
@@ -291,41 +327,86 @@ struct PlayerView: View {
         )
     }
 
-    private var favoriteHint: String {
-        switch SlideshowItemActionPolicy.favoriteAvailability(
-            source: model.currentAsset?.source ?? .bundled,
-            authorization: store.library.authorization
-        ) {
-        case .allowed:
-            return "Marks or unmarks this Apple Photos item as a favorite."
-        case .needsFullAccess:
-            return "Favorite requires Full Photos access. Exclude never deletes originals."
-        case .notApplePhoto:
-            return "Favorites apply to Apple Photos items. Exclude hides this item in Canvas only."
-        }
+    private var tiles: [CaptureDateOverlayGeometry.TileFrame] {
+        guard let frame = presentedFrame else { return [] }
+        return CaptureDateOverlayGeometry.tileFrames(imageSizes: frame.layoutImages.map(\.canvasDisplaySize),
+            style: fullscreenLayout, canvasSize: mediaSize, spacing: CGFloat(store.settings.spacing))
     }
 
-    private func excludeCurrent() {
-        guard let id = model.currentAsset?.id else { return }
+    private func requestAction(_ action: TileAction) {
+        guard let frame = presentedFrame, !trackingSwipe, !isLocked else { return }
+        finishFrameTransition()
+        if frame.layoutAssets.count > 1 {
+            choosing = action
+        } else { perform(action, on: frame.asset) }
+    }
+
+    private func tileChooser(_ action: TileAction) -> some View {
+        ZStack {
+            Color.black.opacity(0.25)
+            if let frame = presentedFrame {
+                ForEach(tiles, id: \.index) { tile in
+                    if frame.layoutAssets.indices.contains(tile.index) {
+                        let item = frame.layoutAssets[tile.index]
+                        let label = SlideshowItemActionPolicy.position(tile.frame, in: mediaSize, count: tiles.count)
+                        Button { perform(action, on: item) } label: {
+                            Text(label).font(.headline).padding(16)
+                                .foregroundStyle(.black).background(.white, in: Capsule())
+                                .frame(width: tile.frame.width, height: tile.frame.height)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(action == .favorite && item.source != .applePhotos)
+                        .accessibilityLabel("\(label) photo, \(action == .exclude ? "hide from Canvas" : item.isFavorite ? "remove favorite" : "add favorite")")
+                        .accessibilityIdentifier("tile-action-\(tile.index)")
+                        .position(x: tile.frame.midX, y: tile.frame.midY)
+                    }
+                }
+            }
+            VStack {
+                Text(action == .exclude ? "Which photo should Canvas hide?" : "Choose an Apple photo")
+                    .font(.headline).padding(12).background(.black.opacity(0.8), in: Capsule())
+                Spacer()
+                Button("Cancel") { choosing = nil }
+                    .font(.headline).padding(14).background(.black.opacity(0.8), in: Capsule())
+            }
+            .foregroundStyle(.white).padding(.vertical, 36)
+        }
+        .ignoresSafeArea()
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private func commitExclusion() {
+        guard let id = pendingHide else { return }
+        pendingHide = nil
         store.settingsStore.update {
             $0.filters.excludedAssetIDs = SlideshowItemActionPolicy.excluding(id, from: $0.filters.excludedAssetIDs)
         }
-        scheduleHide()
     }
 
-    private func favoriteCurrent() {
-        guard let item = model.currentAsset else { return }
+    private func perform(_ action: TileAction, on item: CanvasMediaItem) {
+        choosing = nil
+        guard presentedFrame?.layoutAssets.contains(where: { $0.id == item.id }) == true else { return }
+        if action == .exclude {
+            commitExclusion()
+            pendingHide = item.id
+            UIAccessibility.post(notification: .announcement, argument: "Photo hidden from Canvas. Undo available.")
+            scheduleHide()
+            return
+        }
         switch SlideshowItemActionPolicy.favoriteAvailability(source: item.source, authorization: store.library.authorization) {
         case .allowed:
-            if let asset = item.appleAsset {
-                Task { await store.library.toggleFavorite(asset) }
+            guard let asset = item.appleAsset else { return }
+            Task {
+                if await store.library.toggleFavorite(asset) {
+                    UIAccessibility.post(notification: .announcement, argument: item.isFavorite ? "Favorite removed" : "Added to favorites")
+                } else { itemActionMessage = "Apple Photos couldn’t update this favorite. Try again." }
             }
         case .needsFullAccess:
-            itemActionMessage = "Favorite needs Full Photos access in Settings. Exclude hides this item from Canvas slideshows and never deletes the original."
+            itemActionMessage = "Allow full Photos access in Settings to change favorites."
         case .notApplePhoto:
-            itemActionMessage = "Favorites apply to Apple Photos items. Use Exclude to hide this item from Canvas without deleting it."
+            itemActionMessage = "Only Apple Photos items can be marked as favorites."
         }
-        scheduleHide()
     }
 
     private var keyboardShortcuts: some View {
@@ -338,7 +419,7 @@ struct PlayerView: View {
                 .keyboardShortcut(.space, modifiers: [])
             Button("Close slideshow") { closePlayer() }
                 .keyboardShortcut(.escape, modifiers: [])
-            Button("Exclude from Canvas") { excludeCurrent() }
+            Button("Exclude from Canvas") { requestAction(.exclude) }
                 .keyboardShortcut("e", modifiers: [.command])
         }
         .opacity(0.001)
@@ -400,6 +481,8 @@ struct PlayerView: View {
                             Text(message)
                                 .font(.title3.weight(.medium))
                                 .multilineTextAlignment(.center)
+                            Button("Choose more photos") { showRecoveryAlbums = true }.buttonStyle(.primaryCanvas)
+                            Button("Change layout or filters") { showRecoverySettings = true }.buttonStyle(.bordered)
                         }
                         .foregroundStyle(.white)
                         .padding(28)
@@ -425,16 +508,22 @@ struct PlayerView: View {
             }
             .clipped()
             .background(Color.black)
+            .coordinateSpace(name: "frame-media")
+            .simultaneousGesture(tapGesture)
             .onAppear {
+                mediaSize = proxy.size
                 pageWidth = proxy.size.width
                 model.updateCanvasSize(proxy.size)
                 present(model.displayedFrame)
             }
             .onChange(of: model.displayedFrame?.id) { _, _ in
+                if model.displayedFrame == nil { choosing = nil }
                 present(model.displayedFrame)
             }
             .onChange(of: proxy.size) { _, size in
                 resetDrag()
+                mediaSize = size
+                choosing = nil
                 pageWidth = size.width
                 model.updateCanvasSize(size)
             }
@@ -719,44 +808,46 @@ struct PlayerView: View {
                 }
                 .buttonStyle(.plain).background(.ultraThinMaterial, in: Circle())
                 .accessibilityLabel("Photo details and playback log")
-                Button { isLocked = true } label: { Image(systemName: "lock.open").font(.headline).frame(width: 44, height: 44) }.buttonStyle(.plain).background(.ultraThinMaterial, in: Circle())
+                Button { isLocked = true } label: { Image(systemName: "lock.open").font(.headline).frame(width: 44, height: 44) }.buttonStyle(.plain).background(.ultraThinMaterial, in: Circle()).accessibilityLabel("Lock controls")
             }
             .padding(.horizontal, 16).padding(.top, 8)
             Spacer()
             VStack(spacing: 14) {
                 ProgressView(value: model.progress).tint(.white).padding(.horizontal, 16)
                 HStack(spacing: 34) {
-                    Button { model.previous(); scheduleHide() } label: { Image(systemName: "backward.fill").font(.title2) }
+                    Button { model.previous(); scheduleHide() } label: { Image(systemName: "backward.fill").font(.title2).frame(width: 44, height: 44).contentShape(Rectangle()) }
                         .accessibilityLabel("Previous photo")
                         .accessibilityIdentifier("previous-slideshow-item")
                     Button { model.togglePlaying(); scheduleHide() } label: { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").font(.title).frame(width: 64, height: 64).background(.white, in: Circle()).foregroundStyle(.black) }
                         .accessibilityLabel(model.isPlaying ? "Pause slideshow" : "Resume slideshow")
                         .accessibilityIdentifier("toggle-slideshow-playback")
-                    Button { model.next(); scheduleHide() } label: { Image(systemName: "forward.fill").font(.title2) }
+                    Button { model.next(); scheduleHide() } label: { Image(systemName: "forward.fill").font(.title2).frame(width: 44, height: 44).contentShape(Rectangle()) }
                         .accessibilityLabel("Next photo")
                         .accessibilityIdentifier("next-slideshow-item")
                 }.foregroundStyle(.white)
                 HStack(spacing: 20) {
-                    Button(action: excludeCurrent) {
+                    Button { requestAction(.exclude) } label: {
                         Label("Exclude", systemImage: "eye.slash")
                             .font(.subheadline.weight(.semibold))
                     }
                     .accessibilityLabel("Exclude from Canvas")
                     .accessibilityHint("Hides this item from future slideshows. Originals are not deleted.")
                     .accessibilityIdentifier("exclude-slideshow-item")
-                    Button(action: favoriteCurrent) {
+                    if canFavorite {
+                    Button { requestAction(.favorite) } label: {
                         Label(
-                            model.currentAsset?.isFavorite == true ? "Favorited" : "Favorite",
-                            systemImage: model.currentAsset?.isFavorite == true ? "heart.fill" : "heart"
+                            presentedFrame?.layoutAssets.count == 1 && model.currentAsset?.isFavorite == true ? "Favorited" : "Favorite",
+                            systemImage: presentedFrame?.layoutAssets.count == 1 && model.currentAsset?.isFavorite == true ? "heart.fill" : "heart"
                         )
                         .font(.subheadline.weight(.semibold))
                     }
-                    .accessibilityLabel(model.currentAsset?.isFavorite == true ? "Remove favorite" : "Favorite")
-                    .accessibilityHint(favoriteHint)
+                    .accessibilityLabel(presentedFrame?.layoutAssets.count == 1 && model.currentAsset?.isFavorite == true ? "Remove favorite" : "Favorite")
+                    .accessibilityHint("Choose which Apple photo to update.")
                     .accessibilityIdentifier("favorite-slideshow-item")
+                    }
                 }
                 .foregroundStyle(.white)
-                HStack { Label("\(model.currentIndex + 1) of \(model.queueCount)", systemImage: "photo").font(.caption); Spacer(); if model.currentAsset?.isFavorite == true { Image(systemName: "heart.fill") } }
+                HStack { Label("\(model.currentIndex + 1) of \(model.queueCount)", systemImage: "photo").font(.caption); Spacer(); if presentedFrame?.layoutAssets.count == 1 && model.currentAsset?.isFavorite == true { Image(systemName: "heart.fill") } }
                     .foregroundStyle(.white.opacity(0.8)).padding(.horizontal, 16)
             }.padding(.bottom, 8).background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
         }.foregroundStyle(.white).transition(.opacity)
@@ -1080,9 +1171,41 @@ struct PlayerView: View {
             stopMinutes: settings.effectiveNightDimmingStopMinutes
         )
     }
-    private var lockBadge: some View { VStack { Spacer(); Label("Controls locked", systemImage: "lock.fill").font(.caption).foregroundStyle(.white.opacity(0.7)).padding(10).background(.black.opacity(0.35), in: Capsule()).padding(.bottom, 8) } }
-    private var tapGesture: some Gesture { TapGesture(count: 2).onEnded { if !isLocked && !isEditingLayout, let asset = model.currentAsset?.appleAsset { Task { await store.library.toggleFavorite(asset) } } }
-        .exclusively(before: TapGesture(count: 1).onEnded { if !isLocked && !isEditingLayout { controlsVisible.toggle(); scheduleHide() } }) }
+    private var lockBadge: some View {
+        VStack {
+            Spacer()
+            Label("Locked · Touch and hold to unlock", systemImage: "lock.fill")
+                .font(.footnote).foregroundStyle(.white).padding(12)
+                .background(.black.opacity(0.7), in: Capsule()).padding(.bottom, 8)
+                .accessibilityLabel("Controls locked")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Double tap to unlock")
+                .accessibilityAction { unlock() }
+                .accessibilityAction(named: "Unlock controls") { unlock() }
+        }
+    }
+    private func unlock() {
+        isLocked = false
+        controlsVisible = true
+        scheduleHide()
+    }
+
+    private var tapGesture: some Gesture {
+        SpatialTapGesture(count: 2, coordinateSpace: .named("frame-media"))
+            .onEnded { tap in
+                guard !isLocked, !isEditingLayout, choosing == nil, let frame = presentedFrame else { return }
+                guard canFavorite else { controlsVisible = true; scheduleHide(); return }
+                guard let tile = tiles.first(where: { $0.frame.contains(tap.location) }),
+                      frame.layoutAssets.indices.contains(tile.index) else { return }
+                perform(.favorite, on: frame.layoutAssets[tile.index])
+            }
+            .exclusively(before: TapGesture(count: 1).onEnded {
+                if !isLocked && !isEditingLayout && choosing == nil {
+                    controlsVisible.toggle()
+                    scheduleHide()
+                }
+            })
+    }
     private var swipeGesture: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($dragging) { _, active, _ in active = true }
@@ -1146,7 +1269,7 @@ struct PlayerView: View {
     }
     private func scheduleHide() {
         hideTask?.cancel()
-        guard !isEditingLayout else { return }
+        guard !isEditingLayout, !requiresVisibleControls else { return }
         let delay = store.settings.controlAutoHide
         guard ControlsAutoHidePolicy.shouldSchedule(
             alwaysVisible: store.settings.overlays.alwaysVisible,
@@ -1159,7 +1282,7 @@ struct PlayerView: View {
             guard !Task.isCancelled,
                   ControlsAutoHidePolicy.isExpired(now: Date(), startedAt: startedAt, delay: delay),
                   playbackGateAllows,
-                  !store.settings.overlays.alwaysVisible else { return }
+                  !requiresVisibleControls, !store.settings.overlays.alwaysVisible else { return }
             controlsVisible = false
         }
     }
@@ -1173,6 +1296,9 @@ struct PlayerView: View {
                 }
                 .accessibilityIdentifier("open-playback-log")
                 if let item = model.currentAsset {
+                    if let first = tiles.first, tiles.count > 1 {
+                        LabeledContent("Showing details for", value: SlideshowItemActionPolicy.position(first.frame, in: mediaSize, count: tiles.count) + " photo")
+                    }
                     LabeledContent("Source", value: item.source.title)
                     if playbackAudit.enabled {
                         LabeledContent("Playback log label", value: String(playbackAudit.mediaToken(item.id).prefix(8)))
@@ -1182,11 +1308,11 @@ struct PlayerView: View {
                     LabeledContent("Dimensions", value: "\(item.pixelWidth) × \(item.pixelHeight)")
                     LabeledContent("Favorite", value: item.isFavorite ? "Yes" : "No")
                     if let asset = item.appleAsset {
-                        Button { favoriteCurrent() } label: { Label(asset.isFavorite ? "Remove favorite" : "Favorite", systemImage: asset.isFavorite ? "heart.slash" : "heart") }
+                        Button { showDetails = false; requestAction(.favorite) } label: { Label(asset.isFavorite ? "Remove favorite" : "Favorite", systemImage: asset.isFavorite ? "heart.slash" : "heart") }
                         Button { UIApplication.shared.open(URL(string: "photos-redirect://")!) } label: { Label("Open Photos", systemImage: "photo.on.rectangle") }
                     }
                     Button {
-                        excludeCurrent()
+                        requestAction(.exclude)
                         showDetails = false
                     } label: { Label("Exclude from Canvas", systemImage: "eye.slash") }
                     if let url = item.localURL { ShareLink(item: url) { Label("Share item", systemImage: "square.and.arrow.up") } }
@@ -1295,7 +1421,7 @@ struct PlayerView: View {
     }
 
     private var playbackGateAllows: Bool {
-        powerAllowsPlayback && scheduleMonitor.isPlaybackAllowed && scenePhase == .active && !isEditingLayout
+        powerAllowsPlayback && scheduleMonitor.isPlaybackAllowed && scenePhase == .active && !isEditingLayout && choosing == nil && !showRecoveryAlbums && !showRecoverySettings
     }
 
     private func updatePowerState() {
@@ -1310,7 +1436,7 @@ struct PlayerView: View {
 /// Shared visual state for the non-geometric transition styles. Keeping the
 /// modifier value-type and pure lets SwiftUI interpolate every property during
 /// the same transition animation.
-private struct CanvasTransitionModifier: ViewModifier {
+struct CanvasTransitionModifier: ViewModifier {
     let state: CanvasFrameTransitionState
 
     private var anchor: UnitPoint {

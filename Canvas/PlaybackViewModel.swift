@@ -43,7 +43,15 @@ final class PlaybackViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var queueCount = 0
     @Published private(set) var currentIndex = 0
-    @Published private(set) var elapsed = 0.0
+    private(set) var elapsed = 0.0
+    var showsProgress = true {
+        didSet {
+            if showsProgress, !oldValue, let currentAsset {
+                let duration = PlaybackTimingPolicy.duration(for: currentAsset.kind, settings: settings, mediaDuration: currentMediaDuration)
+                progress = min(elapsed / duration, 1)
+            }
+        }
+    }
     private var mediaItems: ((CanvasSettings) -> [CanvasMediaItem])?
     private var libraryIsComplete: ((CanvasSettings) -> Bool)?
     private var waitingForAlbums = false
@@ -484,6 +492,7 @@ final class PlaybackViewModel: ObservableObject {
     private func performReload(settings updatedSettings: CanvasSettings?, rebuildQueue: Bool) async {
         guard let mediaItems, sessionActive else { return }
         let previousMode = settings.queueMode
+        let priorExclusions = settings.filters.excludedAssetIDs
         if let updatedSettings { settings = updatedSettings }
         if settings.queueMode == .shuffle && !restoredCycle {
             shuffleCycle = cycleStore?.load() ?? ShuffleCycle()
@@ -585,11 +594,16 @@ final class PlaybackViewModel: ObservableObject {
         }
         queueCount = availableItems.count
         recoveryStartIndex = nil
-        let readableIDs = Set(candidateQueue.map(\.id))
-        if displayedFrame?.layoutAssets.contains(where: { !readableIDs.contains($0.id) }) == true {
-            // Revoked or removed assets cannot remain visible while another
-            // frame is loading, or remain available through navigation history.
-            displayedFrame = nil
+        let missing = Set(layoutAssets.map(\.id)).subtracting(candidateIDs)
+        if !missing.isEmpty {
+            // A user hide may bridge to the next complete frame. Recheck the
+            // provider without the new exclusions so a revocation always wins.
+            var priorFilter = settings
+            priorFilter.filters.excludedAssetIDs = priorExclusions
+            let canBridge = playbackAllowed && !candidateQueue.isEmpty && !isRecovering
+                && missing.isSubset(of: settings.filters.excludedAssetIDs.subtracting(priorExclusions))
+                && missing.isSubset(of: Set(mediaItems(priorFilter).map(\.id)))
+            if !canBridge { displayedFrame = nil }
         }
 
         if settings.queueMode == .shuffle && shuffleCycle.pendingIDs().isEmpty && !(libraryIsComplete?(settings) ?? true) {
@@ -1144,6 +1158,9 @@ final class PlaybackViewModel: ObservableObject {
         pendingFrameReload = false
         isRecovering = true
         pendingNavigationDirection = nil
+        if layoutAssets.contains(where: { settings.filters.excludedAssetIDs.contains($0.id) }) {
+            displayedFrame = nil
+        }
         if pairsPortraits, let frame = displayedFrame, frame.layoutAssets.count == 1,
            frame.asset.kind != .video, expectedOrientation(for: frame.asset) == .portrait {
             recoveryStartIndex = currentIndex
@@ -1710,7 +1727,7 @@ final class PlaybackViewModel: ObservableObject {
 
                 let elapsed = min(duration, initialElapsed + Date().timeIntervalSince(startedAt))
                 self.elapsed = elapsed
-                self.progress = min(elapsed / duration, 1)
+                if self.showsProgress { self.progress = min(elapsed / duration, 1) }
                 guard elapsed >= duration else { continue }
 
                 // Timed transitions must replace the displayed group as a

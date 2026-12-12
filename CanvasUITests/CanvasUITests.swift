@@ -129,6 +129,7 @@ final class CanvasUITests: XCTestCase {
         let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Start your frame")).firstMatch
         XCTAssertTrue(start.waitForExistence(timeout: 5)); start.tap()
         XCTAssertTrue(app.staticTexts["fixture-player-state"].waitForExistence(timeout: 10))
+        if extraArguments.contains("--canvas-ui-action-test") { return app }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.buttons["close-slideshow"])], timeout: 5), .completed)
         return app
     }
@@ -816,7 +817,14 @@ final class CanvasUITests: XCTestCase {
     func testOnboardingFirstScreen() {
         let app = XCUIApplication(); app.launchArguments = ["--canvas-ui-reset"]; app.launch()
         XCTAssertTrue(app.staticTexts["Canvas"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Continue"].waitForExistence(timeout: 3))
+        let demo = app.buttons["Play Landscapes"]
+        XCTAssertTrue(demo.waitForExistence(timeout: 5))
+        XCTAssertTrue(demo.isHittable)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Apple Photos'")).firstMatch.exists)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Google Photos'")).firstMatch.exists)
+        demo.tap()
+        XCTAssertTrue(app.buttons["close-slideshow"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["favorite-slideshow-item"].exists)
     }
 
     func testOnboardingLandscapeContentRemainsReachable() {
@@ -824,28 +832,46 @@ final class CanvasUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication()
-        app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-onboarding-album"]
+        app.launchArguments = ["--canvas-ui-reset"]
         app.launch()
         XCUIDevice.shared.orientation = .landscapeLeft
-        let explanation = app.staticTexts["Canvas turns this device into a calm, private digital frame. Choose the albums you love and let the moments unfold."]
-        XCTAssertTrue(explanation.waitForExistence(timeout: 5))
-        let page = app.scrollViews["onboarding-welcome"]
-        XCTAssertTrue(page.exists)
-        func scroll(_ element: XCUIElement) {
-            element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-                .press(forDuration: 0.05, thenDragTo: element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)))
-        }
-        for _ in 0..<4 where explanation.frame.maxY > app.buttons["Continue"].frame.minY {
-            scroll(page)
-        }
-        XCTAssertLessThanOrEqual(explanation.frame.maxY, app.buttons["Continue"].frame.minY)
-        XCTAssertTrue(app.buttons["Continue"].isHittable)
-        app.buttons["Continue"].tap()
-        let selectAlbums = app.buttons["Select albums"]
-        for _ in 0..<4 where !selectAlbums.isHittable { scroll(app.scrollViews["onboarding-albums"]) }
+        let page = app.scrollViews["onboarding-albums"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Choose your first album"].exists)
+        let selectAlbums = app.buttons["All included albums"]
+        for _ in 0..<4 where !selectAlbums.isHittable { page.swipeUp() }
         XCTAssertTrue(selectAlbums.isHittable)
         selectAlbums.tap()
         XCTAssertTrue(app.navigationBars["Choose albums"].waitForExistence(timeout: 5))
+        app.staticTexts["Landscapes"].tap()
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["Start your frame"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.switches["onboarding-include-screenshots"].exists)
+        app.buttons["Start your frame"].tap()
+        XCTAssertTrue(app.buttons["close-slideshow"].waitForExistence(timeout: 8))
+    }
+
+    func testPairedExclusionUsesRightTileAndCanUndo() throws {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = startCrossfade(["--canvas-ui-mixed-aspects", "--canvas-ui-shuffle-boundary",
+                                  "--canvas-ui-crossfade-manual", "--canvas-ui-action-test"], orientation: .landscapeLeft)
+        let state = app.staticTexts["fixture-player-state"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS ';group=2;'"), object: state)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+        let pause = app.buttons["toggle-slideshow-playback"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 4))
+        pause.tap()
+        app.buttons["exclude-slideshow-item"].tap()
+        let right = app.buttons["tile-action-1"]
+        XCTAssertTrue(right.waitForExistence(timeout: 4))
+        XCTAssertTrue(right.label.contains("Right"))
+        right.tap()
+        let undo = app.buttons["Undo"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 3))
+        undo.tap()
+        XCTAssertFalse(undo.exists)
+        XCTAssertTrue(state.label.contains(";group=2;"))
+        XCTAssertEqual(pause.label, "Resume slideshow")
     }
 
     func testHomeAndSettingsSurface() {
@@ -1270,20 +1296,17 @@ final class CanvasUITests: XCTestCase {
         app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-onboarding-album"]
         app.launch()
 
-        XCTAssertTrue(app.buttons["Continue"].waitForExistence(timeout: 5))
-        app.buttons["Continue"].tap()
         XCTAssertTrue(app.staticTexts["Family favorites"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.switches["onboarding-include-screenshots"].waitForExistence(timeout: 3))
         XCTAssertEqual(app.switches["onboarding-include-screenshots"].value as? String, "0")
         XCTAssertEqual(app.switches["onboarding-include-videos"].value as? String, "0")
         XCTAssertTrue(app.switches["onboarding-shelf-frame"].exists)
 
-        app.buttons["Continue"].tap()
         XCTAssertFalse(app.navigationBars["Choose albums"].exists)
-        XCTAssertTrue(app.buttons["Start Canvas"].waitForExistence(timeout: 3))
-
-        app.buttons["Start Canvas"].tap()
-        XCTAssertTrue(app.staticTexts["Your quiet gallery"].waitForExistence(timeout: 3))
+        app.buttons["Start your frame"].tap()
+        XCTAssertTrue(app.alerts["Choose photos to start"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Manage albums"].tap()
+        XCTAssertTrue(app.navigationBars["Choose albums"].waitForExistence(timeout: 5))
     }
 
     func testPhotoDurationLabelUpdatesWhileDragging() {
@@ -1356,8 +1379,9 @@ final class CanvasUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--canvas-ui-reset", "--canvas-ui-minute-duration"]
         app.launch()
-        let duration = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 min photos")).firstMatch
-        XCTAssertTrue(duration.waitForExistence(timeout: 5))
+        let start = app.buttons["start-your-frame"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        XCTAssertTrue((start.value as? String)?.contains("1 min per photo") == true)
     }
 
     func testGooglePhotosConnectionAndAlbumVisibilityPersistence() {
@@ -1424,6 +1448,9 @@ final class CanvasUITests: XCTestCase {
         let contributorGuidance = app.staticTexts["google-shared-contributor-guidance"]
         let additiveGuidance = app.staticTexts["google-additive-picker-guidance"]
         let importForm = app.collectionViews.firstMatch
+        let sharedHelp = app.buttons["Shared albums and contributions"]
+        XCTAssertTrue(sharedHelp.waitForExistence(timeout: 5))
+        sharedHelp.tap()
         for _ in 0..<6 where !contributorGuidance.exists || !additiveGuidance.exists { importForm.swipeUp() }
         XCTAssertTrue(contributorGuidance.waitForExistence(timeout: 3))
         XCTAssertTrue(additiveGuidance.waitForExistence(timeout: 3))
@@ -1431,6 +1458,9 @@ final class CanvasUITests: XCTestCase {
         XCTAssertTrue(additiveGuidance.label.contains("previously saved Canvas items stay"))
         XCTAssertTrue(additiveGuidance.label.contains("2,000 items"))
 
+        let appleHelp = app.buttons["Apple Photos copy"]
+        for _ in 0..<6 where !appleHelp.isHittable { importForm.swipeUp() }
+        appleHelp.tap()
         let appleMirrorGuidance = app.staticTexts["google-apple-photos-mirror-guidance"]
         let fullAccessGuidance = app.staticTexts["google-apple-full-access-guidance"]
         for _ in 0..<8 where !appleMirrorGuidance.exists || !fullAccessGuidance.exists { importForm.swipeUp() }

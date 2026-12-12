@@ -23,10 +23,20 @@ final class CanvasTests: XCTestCase {
         XCTAssertEqual(loader.cache.totalCostLimit, AssetImageLoader.cacheTotalCostLimit)
     }
 
+    private func queueItem(_ id: String, date: Date? = nil, favorite: Bool = false) -> CanvasMediaItem {
+        CanvasMediaItem(id: id, source: .bundled, kind: .photo, creationDate: date, filename: id,
+                        isFavorite: favorite, pixelWidth: 100, pixelHeight: 200, albumTitle: "Demo",
+                        appleAsset: nil, localURL: nil, contentHash: nil)
+    }
+
     func testShuffleIsDeterministicForSeed() {
-        let ids = ["a", "b", "c", "d", "e"]
-        XCTAssertEqual(QueueAlgorithm.orderedIDs(ids, mode: .shuffle, seed: 42), QueueAlgorithm.orderedIDs(ids, mode: .shuffle, seed: 42))
-        XCTAssertNotEqual(QueueAlgorithm.orderedIDs(ids, mode: .shuffle, seed: 42), ids)
+        let items = (0..<4000).map { queueItem(String($0)) }
+        func order(_ seed: Int) -> [String] {
+            QueueBuilder.build(items, mode: .shuffle, repeatEnabled: true, shuffleSeed: seed).map(\.id)
+        }
+        XCTAssertEqual(order(42), order(42))
+        XCTAssertNotEqual(order(42), order(43))
+        XCTAssertEqual(Set(order(42)), Set(items.map(\.id)))
     }
 
     func testQueueShuffleSamplesEverySelectedLibraryBeforeRepeatingALargeLibrary() {
@@ -230,12 +240,15 @@ final class CanvasTests: XCTestCase {
     func testLinearQueueAndFavoriteOrdering() {
         let ids = ["a", "b", "c"]
         let dates: [String: Date] = ["a": Date(timeIntervalSince1970: 30), "b": Date(timeIntervalSince1970: 10), "c": Date(timeIntervalSince1970: 20)]
-        XCTAssertEqual(QueueAlgorithm.orderedIDs(ids, mode: .oldestFirst, dates: dates), ["b", "c", "a"])
-        XCTAssertEqual(QueueAlgorithm.orderedIDs(ids, mode: .favoritesFirst, favorites: ["c"]), ["c", "a", "b"])
+        let items = ids.map { queueItem($0, date: dates[$0], favorite: $0 == "c") }
+        XCTAssertEqual(QueueBuilder.build(items, mode: .oldestFirst, repeatEnabled: false).map(\.id), ["b","c","a"])
+        XCTAssertEqual(QueueBuilder.build(items, mode: .favoritesFirst, repeatEnabled: false).map(\.id), ["c","a","b"])
     }
 
     func testRecentAvoidanceMovesRecentItemsToTail() {
-        XCTAssertEqual(QueueAlgorithm.applyingRecentAvoidance(["a", "b", "c", "d"], previous: ["b", "c"], count: 2), ["a", "d", "b", "c"])
+        let items = ["a","b","c","d"].map { queueItem($0) }
+        XCTAssertEqual(QueueBuilder.build(items, mode: .albumOrder, repeatEnabled: true,
+                                          previousIDs: ["b","c"], recentAvoidance: 2).map(\.id), ["a","d","b","c"])
     }
 
     func testFilterMediaAndDates() {
@@ -1920,6 +1933,33 @@ final class CanvasTests: XCTestCase {
         XCTAssertEqual(AppleAlbumCategory.albums(from: allAlbums, in: .other).map(\.id), [other.id])
         let selected = [sharedFlag, sharedSubtype]
         XCTAssertEqual(selected.map(\.id), [sharedFlag.id, sharedSubtype.id])
+    }
+
+    func testTileHitRegionsStaySeparateAndFollowWindowRotation() {
+        for size in [CGSize(width: 844, height: 390), CGSize(width: 1376, height: 1032), CGSize(width: 390, height: 844)] {
+            let horizontal = size.width > size.height
+            let image = horizontal ? CGSize(width: 360, height: 480) : CGSize(width: 480, height: 360)
+            let tiles = CaptureDateOverlayGeometry.tileFrames(imageSizes: [image, image], style: .automatic, canvasSize: size, spacing: 8)
+            XCTAssertEqual(tiles.map(\.index), [0,1])
+            XCTAssertEqual(tiles.map { SlideshowItemActionPolicy.position($0.frame, in: size, count: tiles.count) },
+                           horizontal ? ["Left","Right"] : ["Top","Bottom"])
+            XCTAssertFalse(tiles.contains { $0.frame.contains(CGPoint(x: size.width / 2, y: size.height / 2)) })
+            XCTAssertEqual(OverlayPreviewGeometry.normalizedCanvasSize(screenSize: size), size)
+        }
+    }
+
+    func testBundledPhotoBoundsExcludeOnlyCatalogBands() throws {
+        let items = BundledPhotoLibrary.items(for: [BundledPhotoLibrary.cityscapesAlbum], filters: CanvasFilters())
+        var changed = 0
+        for item in items {
+            let url = try XCTUnwrap(item.localURL)
+            let raw = try XCTUnwrap(UIImage(contentsOfFile: url.path)?.cgImage)
+            let image = BundledPhotoLibrary.artwork(raw, for: item)
+            XCTAssertEqual(item.pixelHeight, image.height)
+            XCTAssertEqual(raw.width, image.width)
+            if raw.height != image.height { changed += 1 }
+        }
+        XCTAssertEqual(changed, 3)
     }
 
     func testBundledLandscapesAlbumIsSelectableWithoutPhotosAccess() {

@@ -17,9 +17,22 @@ struct CanvasApp: App {
 
     var body: some Scene {
         WindowGroup {
-            appRoot
+            GeometryReader { window in
+                appRoot.environment(\.canvasWindowSize, window.size)
+            }
                 .environmentObject(store)
                 .preferredColorScheme(store.settings.appearanceMode.colorScheme)
         }
+    }
+}
+
+private struct CanvasWindowSizeKey: EnvironmentKey {
+    static let defaultValue = CGSize(width: 1, height: 1)
+}
+
+extension EnvironmentValues {
+    var canvasWindowSize: CGSize {
+        get { self[CanvasWindowSizeKey.self] }
+        set { self[CanvasWindowSizeKey.self] = newValue }
     }
 }

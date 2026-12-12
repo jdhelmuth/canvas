@@ -55,7 +55,7 @@ struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                    } icon: { Image(systemName: "clock").foregroundStyle(.orange) }
+                    } icon: { Image(systemName: "clock").foregroundStyle(Color.accentColor) }
                 }
                 settingsLink("Schedule & Power", icon: "bolt", summary: store.settings.keepAwake ? "Keep awake" : "System managed") { Form { scheduleSection; powerSection } }
                 settingsLink("Audio", icon: "speaker.wave.2", summary: store.settings.videoMuted ? "All playback muted" : "Playback audio on") { Form { audioSection } }
@@ -101,7 +101,7 @@ struct SettingsView: View {
         NavigationLink(destination: destination().navigationTitle(title).navigationBarTitleDisplayMode(.inline)) {
             Label {
                 VStack(alignment: .leading, spacing: 3) { Text(title); Text(summary).font(.caption).foregroundStyle(.secondary) }
-            } icon: { Image(systemName: icon).foregroundStyle(.orange) }
+            } icon: { Image(systemName: icon).foregroundStyle(Color.accentColor) }
         }
     }
 
@@ -166,7 +166,7 @@ struct SettingsView: View {
             } else {
                 Button { store.settingsStore.settings.filters.startDate = Calendar.current.date(byAdding: .year, value: -1, to: Date()); store.settingsStore.settings.filters.endDate = Date() } label: { Label("Add date range", systemImage: "calendar") }
             }
-            Text("Canvas includes newly captured screenshots automatically when their selected Apple Photos album contains them. It also deduplicates provider IDs, downloaded hashes, and conservative capture metadata across Apple and Google Photos.").font(.footnote).foregroundStyle(.secondary)
+            Text("Screenshots appear only when included. Canvas checks for duplicates across Apple and Google Photos.").font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -175,7 +175,7 @@ struct SettingsView: View {
             Picker("Queue", selection: binding(\.queueMode)) { ForEach(QueueMode.allCases) { Text($0.title).tag($0) } }
             Toggle("Animate Live Photos", isOn: binding(\.filters.animateLivePhotos))
                 .accessibilityIdentifier("animate-live-photos")
-            Text("When off, Live Photos stay in the slideshow as still images.")
+            Text("When off, Live Photos stay in the slideshow as still images and use the Live Photo duration.")
                 .font(.footnote).foregroundStyle(.secondary)
             if store.settings.queueMode == .shuffle {
                 Text("Shuffle plays continuously in a new order each cycle. Unavailable photos stay eligible for later cycles.")
@@ -187,13 +187,15 @@ struct SettingsView: View {
         }
     }
 
-    private var timingSection: some View {
+    @ViewBuilder private var timingSection: some View {
         Section("Timing") {
             DurationSlider(title: "Photo duration", value: binding(\.photoDuration), range: 1...3600)
             DurationSlider(title: "Live Photo duration", value: binding(\.livePhotoDuration), range: 1...3600)
             DurationSlider(title: "Video maximum", value: binding(\.videoDuration), range: 1...3600, allowsUnlimited: true)
             Toggle("Play full videos", isOn: binding(\.playFullVideo))
-            Toggle("Loop Live Photos", isOn: binding(\.loopLivePhotos))
+            if store.settings.filters.animateLivePhotos {
+                Toggle("Loop Live Photos", isOn: binding(\.loopLivePhotos))
+            }
             Toggle("Mute all playback audio", isOn: binding(\.videoMuted))
             if !store.settings.videoMuted {
                 InlineSliderRow(
@@ -204,6 +206,15 @@ struct SettingsView: View {
                     valueText: { "\(Int(($0 * 100).rounded()))%" }
                 )
             }
+        }
+        Section("Playback controls") {
+            Toggle("Keep controls visible", isOn: binding(\.overlays.alwaysVisible))
+            if !store.settings.overlays.alwaysVisible {
+                InlineSliderRow(title: "Hide controls after", value: binding(\.controlAutoHide),
+                                range: 1...30, valueText: { $0.cleanSeconds })
+            }
+            Text("Tap the frame to show controls. Touch and hold to unlock.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
     private var transitionSection: some View {
@@ -217,6 +228,9 @@ struct SettingsView: View {
                 valueText: { String(format: "%.1f sec", $0) }
             )
             Toggle("Random style", isOn: binding(\.randomTransitions))
+            TransitionSample(settings: store.settings)
+            Text("Automatic playback uses this transition. Swipes move the whole slide in the direction you drag. Reduce Motion softens movement.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
     private var layoutSection: some View {
@@ -229,6 +243,10 @@ struct SettingsView: View {
                 ForEach(MediaFramingMode.allCases) { Text($0.title).tag($0) }
             }
             .accessibilityHint("Fit with border preserves the entire original image; Fill / zoom may crop to fill the tile.")
+            if [.automatic, .pairHorizontal, .portraitPair].contains(store.settings.layout) {
+                Text("In landscape, portraits appear together at full height. Wider portraits may be trimmed at the sides, even with Fit selected.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Toggle("Blurred background", isOn: binding(\.blurBackground))
             InlineSliderRow(
                 title: "Spacing",
@@ -526,7 +544,7 @@ struct SettingsView: View {
                         showsAirQuality: store.settings.overlays.effectiveWeatherShowAirQuality
                     )
                 }
-                Toggle("Always visible", isOn: binding(\.overlays.alwaysVisible))
+
             } label: {
                 Text(OverlaySettingsGroup.weather.title)
             }
@@ -643,12 +661,6 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            InlineSliderRow(
-                title: "Hide controls after",
-                value: binding(\.controlAutoHide),
-                range: 1...30,
-                valueText: { $0.cleanSeconds }
-            )
         }
     }
     private var audioSection: some View {
@@ -942,7 +954,7 @@ private struct ClockOverlayPreview: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var previewImages: [UIImage] = []
     @State private var previewItems: [CanvasMediaItem] = []
-    @State private var isLandscape = UIScreen.main.bounds.width > UIScreen.main.bounds.height
+    @Environment(\.canvasWindowSize) private var windowSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -951,8 +963,7 @@ private struct ClockOverlayPreview: View {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 GeometryReader { proxy in
                     let canvasSize = OverlayPreviewGeometry.normalizedCanvasSize(
-                        screenSize: UIScreen.main.bounds.size,
-                        isLandscape: isLandscape
+                        screenSize: windowSize
                     )
                     let scale = OverlayPreviewGeometry.scale(containerSize: proxy.size, canvasSize: canvasSize)
                     ZStack {
@@ -960,7 +971,7 @@ private struct ClockOverlayPreview: View {
                             if !previewImages.isEmpty {
                                 LayoutCanvas(
                                     images: previewImages,
-                                    style: .automatic,
+                                    style: store.settings.layout,
                                     fit: store.settings.effectiveFramingMode.preservesEntireImage,
                                     background: MediaBackdropView.neutralFallback,
                                     blurredBackground: store.settings.blurBackground,
@@ -991,36 +1002,17 @@ private struct ClockOverlayPreview: View {
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .clipped()
                 }
-                .frame(height: horizontalSizeClass == .compact ? 168 : 230)
+                .frame(height: min(horizontalSizeClass == .compact ? 168 : 230, max(84, windowSize.height * 0.26)))
             }
-            Text("Preview only — changes apply to the next frame immediately and are saved with your settings.")
+            Text("Changes are saved automatically.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Live clock and overlay preview")
         .task(id: previewKey) { await loadPreviewImage() }
-        .onAppear {
-            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-            updateOrientation()
-        }
-        .onDisappear { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            updateOrientation()
-        }
         .onChange(of: store.settings.overlays.showWeather) { _, enabled in
             store.weather.update(showWeather: enabled)
-        }
-    }
-
-    private func updateOrientation() {
-        let orientation = UIDevice.current.orientation
-        if orientation == .landscapeLeft || orientation == .landscapeRight {
-            isLandscape = true
-        } else if orientation == .portrait || orientation == .portraitUpsideDown {
-            isLandscape = false
-        } else {
-            isLandscape = UIScreen.main.bounds.width > UIScreen.main.bounds.height
         }
     }
 
@@ -1302,6 +1294,7 @@ struct DurationSlider: View {
     let allowsUnlimited: Bool
     @State private var liveValue: Double
     @State private var typedValue: String
+    @FocusState private var editing: Bool
 
     init(title: String, value: Binding<Double>, range: ClosedRange<Double>, allowsUnlimited: Bool = false) {
         self.title = title
@@ -1323,12 +1316,14 @@ struct DurationSlider: View {
                     }
                 } label: {
                     Text(displayText)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.accentColor)
                         .accessibilityIdentifier("\(title)-value")
                 }
             }
             HStack {
-                Slider(value: Binding(get: { max(range.lowerBound, liveValue) }, set: { setValue($0) }), in: range, step: 1)
+                Slider(value: Binding(get: { sqrt(max(range.lowerBound, liveValue)) },
+                                      set: { setValue(min(range.upperBound, max(range.lowerBound, ($0 * $0).rounded()))) }),
+                       in: sqrt(range.lowerBound)...sqrt(range.upperBound))
                 .accessibilityLabel(title)
                 .accessibilityValue(displayText)
                 .accessibilityIdentifier("\(title)-slider")
@@ -1338,14 +1333,35 @@ struct DurationSlider: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 78)
                     .accessibilityLabel("\(title) seconds")
+                    .focused($editing)
                     .onChange(of: typedValue) { _, text in
-                        guard let number = Double(text), range.contains(number) else { return }
-                        liveValue = number; value = number
+                        guard editing, let number = Double(text), number.rounded() == number, range.contains(number) else { return }
+                        liveValue = number
+                        value = number
                     }
+                    .onChange(of: editing) { _, focused in
+                        if !focused { syncFromBinding(value) }
+                    }
+            }
+            if editing && (Double(typedValue).map { !range.contains($0) || $0.rounded() != $0 } ?? true) {
+                Text("Enter 1–3,600 whole seconds. The last valid time is still saved.")
+                    .font(.footnote).foregroundStyle(.red)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach([5.0, 10, 15, 30, 60], id: \.self) { seconds in
+                        Button(seconds.cleanSeconds) { setValue(seconds) }
+                            .font(.subheadline.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .tint(liveValue == seconds ? Color.accentColor : .secondary)
+                            .accessibilityLabel("\(title), \(seconds.cleanSeconds)")
+                            .accessibilityAddTraits(liveValue == seconds ? .isSelected : [])
+                    }
+                }
             }
         }
         .onAppear { syncFromBinding(value) }
-        .onChange(of: value) { _, newValue in syncFromBinding(newValue) }
+        .onChange(of: value) { _, newValue in if !editing { syncFromBinding(newValue) } }
     }
 
     private var displayText: String { allowsUnlimited && liveValue <= 0 ? "Unlimited" : liveValue.cleanSeconds }
@@ -1393,5 +1409,46 @@ struct ScheduleEditor: View {
     }
     private func minutesBinding(_ minutes: Binding<Int>) -> Binding<Date> {
         Binding(get: { Calendar.current.date(bySettingHour: minutes.wrappedValue / 60, minute: minutes.wrappedValue % 60, second: 0, of: Date()) ?? Date() }, set: { value in let components = Calendar.current.dateComponents([.hour, .minute], from: value); minutes.wrappedValue = (components.hour ?? 0) * 60 + (components.minute ?? 0) })
+    }
+}
+
+private struct TransitionSample: View {
+    let settings: CanvasSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var progress: CGFloat = 0
+    @State private var style: TransitionStyle = .crossfade
+    @State private var running = false
+
+    var body: some View {
+        Button {
+            guard !running else { return }
+            style = TransitionEngine.resolvedStyle(preferred: settings.transition,
+                random: settings.randomTransitions, excluded: settings.excludedTransitions,
+                reduceMotion: reduceMotion, seed: .random(in: 0...UInt64.max), gestureDirection: 0)
+            progress = 0
+            running = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                withAnimation(.easeInOut(duration: style == .cut ? 0 : settings.transitionDuration)) {
+                    progress = 1
+                } completion: { running = false }
+            }
+        } label: {
+            HStack {
+                ZStack {
+                    tile("mountain.2.fill", .indigo, .outgoing)
+                    tile("sun.max.fill", CanvasStyle.primaryFill, .incoming)
+                }
+                .frame(width: 96, height: 60).clipShape(RoundedRectangle(cornerRadius: 10))
+                Label("Preview transition", systemImage: "play.fill")
+            }
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func tile(_ icon: String, _ color: Color, _ role: CanvasFrameTransitionRole) -> some View {
+        color.overlay(Image(systemName: icon).font(.title2).foregroundStyle(.white))
+            .modifier(CanvasTransitionModifier(state: CanvasFrameTransitionGeometry.state(
+                style: style, role: role, progress: progress, canvasSize: CGSize(width: 96, height: 60))))
     }
 }

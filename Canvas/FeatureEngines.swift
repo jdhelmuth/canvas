@@ -4,29 +4,6 @@ import Photos
 import SwiftUI
 import UIKit
 
-struct QueueAlgorithm {
-    static func orderedIDs(_ ids: [String], mode: QueueMode, favorites: Set<String> = [], dates: [String: Date] = [:], filenames: [String: String] = [:], seed: UInt64 = 1) -> [String] {
-        var result = ids
-        switch mode {
-        case .shuffle:
-            var generator = SeededGenerator(seed: seed)
-            result.shuffle(using: &generator)
-        case .albumOrder: break
-        case .oldestFirst: result.sort { (dates[$0] ?? .distantPast) < (dates[$1] ?? .distantPast) }
-        case .newestFirst: result.sort { (dates[$0] ?? .distantPast) > (dates[$1] ?? .distantPast) }
-        case .filename: result.sort { (filenames[$0] ?? "").localizedCaseInsensitiveCompare(filenames[$1] ?? "") == .orderedAscending }
-        case .favoritesFirst: result.sort { favorites.contains($0) && !favorites.contains($1) }
-        }
-        return result
-    }
-
-    static func applyingRecentAvoidance(_ ids: [String], previous: [String], count: Int) -> [String] {
-        guard count > 0 else { return ids }
-        let recent = Set(previous.suffix(count))
-        return ids.filter { !recent.contains($0) } + ids.filter { recent.contains($0) }
-    }
-}
-
 /// Decides whether the home action can enter playback without relying on a
 /// thumbnail task or on the Google connection state. Apple Photos, Google
 /// Photos, and the included themed albums feed the same queue, so this
@@ -126,6 +103,14 @@ enum ShelfFrameSetup {
 /// Favorite writes need Full Photos access. Exclude only records an ID in
 /// Canvas settings and never deletes a Photos or Google original.
 enum SlideshowItemActionPolicy {
+    static func position(_ tile: CGRect, in size: CGSize, count: Int) -> String {
+        let row = tile.midY < size.height / 2 ? "Top" : "Bottom"
+        let column = tile.midX < size.width / 2 ? "Left" : "Right"
+        if tile.height >= size.height { return column }
+        if tile.width >= size.width { return row }
+        return row + " " + column.lowercased()
+    }
+
     enum FavoriteAvailability: Equatable {
         case allowed
         case needsFullAccess
@@ -1078,8 +1063,8 @@ enum HomeAlbumGridPolicy {
 }
 
 enum HomePlaybackSummary {
-    static func label(queueMode: QueueMode, transition: TransitionStyle) -> String {
-        "\(queueMode.title) · \(transition.title)"
+    static func label(queueMode: QueueMode, transition: TransitionStyle, random: Bool = false) -> String {
+        "\(queueMode.title) · \(random ? "Random transitions" : transition.title)"
     }
 }
 

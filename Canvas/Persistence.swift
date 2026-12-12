@@ -156,7 +156,6 @@ final class AppStore: ObservableObject {
     let library: PhotoLibraryService
     let googlePhotosMirror: GooglePhotosMirrorService
     let googlePhotos: GooglePhotosService
-    let queue: QueueService
     let loader: AssetImageLoader
     let audio: AudioService
     let power: PowerService
@@ -187,7 +186,8 @@ final class AppStore: ObservableObject {
                 $0.photoDuration = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-manual") ? 600 : 1.4
                 $0.transitionDuration = ProcessInfo.processInfo.arguments.contains("--canvas-ui-crossfade-overlap") ? 2.5 : 1
                 $0.automaticNightDimmingEnabled = false
-                $0.controlAutoHide = 0.05; $0.overlays.alwaysVisible = false
+                $0.controlAutoHide = ProcessInfo.processInfo.arguments.contains("--canvas-ui-action-test") ? 30 : 0.05
+                $0.overlays.alwaysVisible = false
                 $0.transition = .crossfade; $0.randomTransitions = false
                 $0.queueMode = .albumOrder; $0.layout = .single
                 $0.framingMode = .fillZoom; $0.blurBackground = false
@@ -356,7 +356,6 @@ final class AppStore: ObservableObject {
             repaired.selectedAlbums = cleanedGoogleSelection
             settingsStore.settings = repaired
         }
-        queue = QueueService()
         loader = AssetImageLoader()
         audio = AudioService()
         power = PowerService()

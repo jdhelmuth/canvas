@@ -862,11 +862,24 @@ final class PhotoLibraryService: NSObject, ObservableObject, PHPhotoLibraryChang
                 }
             } else { canSaveMembership = false }
         }
-        PHPhotoLibrary.shared().register(self)
         if authorization.canRead { refreshAlbums() }
     }
 
-    deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
+    private var observingPhotos = false
+
+    deinit {
+        if observingPhotos { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
+    }
+
+    private func observePhotosIfAuthorized() {
+        guard observingPhotos != authorization.canRead else { return }
+        observingPhotos = authorization.canRead
+        if observingPhotos {
+            PHPhotoLibrary.shared().register(self)
+        } else {
+            PHPhotoLibrary.shared().unregisterChangeObserver(self)
+        }
+    }
 
     func requestAccess() async {
         _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -1061,6 +1074,7 @@ final class PhotoLibraryService: NSObject, ObservableObject, PHPhotoLibraryChang
         cloudIdentities.beginIdentitySnapshot()
         let previousAuthorization = authorization
         authorization = PhotoAuthorizationState(readAccess.authorization())
+        observePhotosIfAuthorized()
         if previousAuthorization != authorization || authorization != .authorized { discardReadableSnapshot() }
         let previousMembership = membership
         let previousReadableIDs = Set(retainedAssets.keys)
@@ -1452,10 +1466,10 @@ final class PhotoLibraryService: NSObject, ObservableObject, PHPhotoLibraryChang
         return PhotoMetadataParser.overlayFields(from: data)
     }
 
-    func toggleFavorite(_ asset: PHAsset) async {
-        guard authorization == .authorized else { return }
-        await withCheckedContinuation { continuation in
-            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest(for: asset).isFavorite = !asset.isFavorite }) { _, _ in continuation.resume() }
+    @discardableResult func toggleFavorite(_ asset: PHAsset) async -> Bool {
+        guard authorization == .authorized else { return false }
+        return await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest(for: asset).isFavorite = !asset.isFavorite }) { success, _ in continuation.resume(returning: success) }
         }
     }
 
@@ -1629,11 +1643,7 @@ final class GooglePhotosMirrorService {
     ) async throws -> GoogleApplePhotosMirrorResult {
         if let loadError = indexStore.loadError { throw loadError }
         var index = indexStore.index
-        var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if status == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-            photoLibrary.refreshAuthorization()
-        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard GooglePhotosMirrorAuthorizationPolicy.permitsNamedAlbumMirroring(status) else {
             var pending = index.albumsByCanvasID[canvasAlbumID] ?? GooglePhotosMirrorAlbumEntry(
                 title: title,
@@ -2338,7 +2348,7 @@ final class AssetImageLoader: ObservableObject {
             generator.maximumSize = size
             if let frame = try? await generator.image(at: .zero) { image = UIImage(cgImage: frame.image) }
         } else if let url = item.localURL {
-            image = LocalPhotoImageDecoder.cgImage(at: url, maximumSize: size).map { UIImage(cgImage: $0) }
+            image = LocalPhotoImageDecoder.cgImage(at: url, maximumSize: size).map { UIImage(cgImage: BundledPhotoLibrary.artwork($0, for: item)) }
         } else {
             image = nil
         }

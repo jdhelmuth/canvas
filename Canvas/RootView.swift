@@ -6,6 +6,8 @@ struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var startAfterSetup = false
+
     var body: some View {
         Group {
 #if DEBUG
@@ -13,15 +15,15 @@ struct RootView: View {
                 LivePhotoDiagnosticView()
             } else if ProcessInfo.processInfo.arguments.contains("--canvas-ui-weather-frame")
                 || ProcessInfo.processInfo.arguments.contains("--canvas-ui-play") {
-                LibraryHomeView()
+                LibraryHomeView(startAfterSetup: $startAfterSetup)
             } else if store.settings.hasCompletedOnboarding {
-                LibraryHomeView()
+                LibraryHomeView(startAfterSetup: $startAfterSetup)
             } else {
-                OnboardingView()
+                OnboardingView(startAfterSetup: $startAfterSetup)
             }
 #else
-            if store.settings.hasCompletedOnboarding { LibraryHomeView() }
-            else { OnboardingView() }
+            if store.settings.hasCompletedOnboarding { LibraryHomeView(startAfterSetup: $startAfterSetup) }
+            else { OnboardingView(startAfterSetup: $startAfterSetup) }
 #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -78,186 +80,181 @@ struct RootView: View {
 
 struct OnboardingView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var step = 0
-    @State private var isRequesting = false
+    @Binding var startAfterSetup: Bool
     @State private var showAlbumPicker = false
-    @State private var albumsConfirmed = false
+    @State private var showGoogle = false
     @State private var applyShelfFrame = false
+    @State private var artwork: UIImage?
 
-    private var gutter: CGFloat { CanvasLayoutMetrics.horizontalInset(sizeClass: horizontalSizeClass) }
+    private var selection: [AlbumReference] { store.settings.selectedAlbums }
 
     var body: some View {
         ZStack {
             CanvasBackground()
-            VStack(spacing: 0) {
-                HStack {
-                    AppMark(size: 44)
-                    Text("Canvas").font(.title2.weight(.semibold))
-                    Spacer()
-                    Text("\(step + 1) / 2").font(.footnote.monospaced()).foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, gutter).padding(.top, 16)
-                TabView(selection: $step) {
-                    onboardingPage("onboarding-welcome") { welcome }.tag(0)
-                    onboardingPage("onboarding-albums") { albums }.tag(1)
-                }
-                .tabViewStyle(.page(indexDisplayMode: .always))
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            let back = Group {
-                if step > 0 {
-                    Button("Back") {
-                        withAnimation {
-                            if step == 1 && albumsConfirmed { albumsConfirmed = false }
-                            else { step -= 1 }
-                        }
-                    }.buttonStyle(.secondaryCanvas)
-                }
-            }
-            let forward = Button(step == 1 && albumsConfirmed ? "Start Canvas" : "Continue") {
-                if step == 1 && store.settings.selectedAlbums.isEmpty && !store.library.authorization.canRead {
-                    isRequesting = true
-                    Task {
-                        await store.library.requestAccess()
-                        isRequesting = false
-                        // The chooser also contains Google Photos, so Apple access being denied
-                        // must not strand onboarding.
-                        showAlbumPicker = true
+            ScrollView {
+                VStack(alignment: .leading, spacing: CanvasStyle.gutter) {
+                    HStack {
+                        AppMark(size: 40)
+                        Text("Canvas").font(.title2.bold())
                     }
-                } else if step == 1 && store.settings.selectedAlbums.isEmpty {
-                    showAlbumPicker = true
-                } else if step == 1 && !albumsConfirmed {
-                    withAnimation { albumsConfirmed = true }
-                } else if step < 1 {
-                    withAnimation { step += 1 }
-                } else {
-                    completeOnboarding()
+                    .padding(.bottom, 8)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(selection.isEmpty ? "Choose your first album" : "Ready for your frame")
+                            .font(.largeTitle.bold()).fontDesign(.rounded)
+                        Text(selection.isEmpty ? "Try an included collection or use your own photos." : "Review your selection before starting the slideshow.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if selection.isEmpty { firstAlbum } else { review }
                 }
+                .frame(maxWidth: CanvasStyle.contentWidth, alignment: .leading)
+                .padding(CanvasStyle.gutter)
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.primaryCanvas)
-            .disabled(isRequesting)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) {
-                    back
-                    Spacer()
-                    forward
-                }
-                VStack(spacing: 10) {
-                    forward
-                    back
-                }
-            }
-            .padding(.horizontal, gutter).padding(.bottom, 12)
-            .background(.ultraThinMaterial)
+            .accessibilityIdentifier("onboarding-albums")
         }
         .sheet(isPresented: $showAlbumPicker) { AlbumPickerView(isOnboarding: true) }
-        // A confirmed selection is only valid for the collection that was
-        // reviewed. If the picker adds/removes an album afterward, require one
-        // fresh Continue tap so Start Canvas can never complete onboarding with
-        // an empty or stale selection.
-        .onChange(of: store.settings.selectedAlbums) { oldSelection, newSelection in
-            if oldSelection != newSelection { albumsConfirmed = false }
+        .sheet(isPresented: $showGoogle) { GooglePhotosImportView() }
+        .task {
+            if let url = BundledPhotoLibrary.url(for: "glacier-sunset.jpg") {
+                artwork = UIImage(contentsOfFile: url.path)
+            }
         }
     }
 
-    // Preserve the spacious portrait composition, while allowing every word
-    // and album choice to remain reachable in landscape or at larger text sizes.
-    private func onboardingPage<Content: View>(_ identifier: String, @ViewBuilder content: @escaping () -> Content) -> some View {
-        GeometryReader { viewport in
-            ScrollView {
-                content()
-                    .frame(minHeight: max(0, viewport.size.height - 48))
-                    .padding(.top, 16)
-                    .padding(.bottom, 32)
+    private var firstAlbum: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Color.clear.aspectRatio(2.1, contentMode: .fit)
+                .background(.quaternary)
+                .overlay {
+                    if let artwork { Image(uiImage: artwork).resizable().scaledToFill() }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: CanvasStyle.radius))
+                .accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                HStack { landscapeLabel.fixedSize(); Spacer(); playDemo.fixedSize() }
+                VStack(alignment: .leading, spacing: 12) { landscapeLabel; playDemo }
             }
-            .accessibilityIdentifier(identifier)
+            Button("All included albums") { showAlbumPicker = true }
+                .font(.headline).frame(minHeight: 44)
+            VStack(spacing: 0) {
+                AppleSourceRow { showAlbumPicker = true }
+                Divider()
+                Button { showGoogle = true } label: {
+                    sourceLabel("Google Photos", "Save selected photos here. Add more manually.", "Import")
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 18)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: CanvasStyle.radius))
         }
     }
 
-    private var welcome: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            Spacer()
-            AppMark(size: 112)
-            Text("Your photos,\nbeautifully at rest.")
-                .font(.largeTitle.weight(.bold))
-                .fontDesign(.rounded)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Canvas turns this device into a calm, private digital frame. Choose the albums you love and let the moments unfold.")
-                .font(.title3).foregroundStyle(.secondary).lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer()
-        }.padding(.horizontal, gutter)
+    private var landscapeLabel: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Landscapes").font(.title2.bold())
+            Text("\(BundledPhotoLibrary.landscapesPhotos.count) photos · No access needed")
+                .foregroundStyle(.secondary)
+        }
     }
 
-    private var albums: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Spacer()
-            Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 64)).foregroundStyle(.blue.gradient)
-            Text("Choose your first albums").font(.title.weight(.bold)).fontDesign(.rounded).fixedSize(horizontal: false, vertical: true)
-            Text(albumsConfirmed ? "Your albums are ready. Start Canvas now, or go back to change the selection." : (store.settings.selectedAlbums.isEmpty ? "Start with Recents, Favorites, an included album such as Landscapes, or any albums from your library." : "\(store.settings.selectedAlbums.count) album\(store.settings.selectedAlbums.count == 1 ? "" : "s") selected"))
-                .font(.title3).foregroundStyle(.secondary)
-            if !store.settings.selectedAlbums.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(store.settings.selectedAlbums) { album in
-                        Label {
-                            Text(album.title).lineLimit(1)
-                        } icon: {
-                            Image(systemName: album.source.symbolName)
-                                .foregroundStyle(album.source.accentColor)
-                        }
-                    }
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    private var playDemo: some View {
+        Button("Play Landscapes") { start(demo: true) }.buttonStyle(.primaryCanvas)
+    }
+
+    private var review: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(selection) { album in
+                Label(album.title, systemImage: album.source.symbolName).font(.headline)
             }
-            Button { showAlbumPicker = true } label: { Label("Select albums", systemImage: "plus") }.buttonStyle(.secondaryCanvas)
-            if !store.settings.selectedAlbums.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Recents can include screenshots and videos. Choose what this first frame should play.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Toggle("Include screenshots", isOn: filterBinding(\.includeScreenshots))
-                        .accessibilityIdentifier("onboarding-include-screenshots")
-                    Toggle("Include videos", isOn: filterBinding(\.includeVideos))
-                        .accessibilityIdentifier("onboarding-include-videos")
-                    Toggle("Set up as a shelf display", isOn: $applyShelfFrame)
-                        .accessibilityIdentifier("onboarding-shelf-frame")
-                    Text("Shelf display turns on the clock, weather, and keep-awake. Weather uses on-device location only if you allow it. You can change this later in Settings.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            Button("Select albums") { showAlbumPicker = true }.buttonStyle(.secondaryCanvas)
+            if selection.contains(where: { $0.source != .bundled }) {
+                Toggle("Include screenshots", isOn: filterBinding(\.includeScreenshots))
+                    .accessibilityIdentifier("onboarding-include-screenshots")
+                Toggle("Include videos", isOn: filterBinding(\.includeVideos))
+                    .accessibilityIdentifier("onboarding-include-videos")
             }
-            Spacer()
-        }.padding(.horizontal, gutter)
+            Toggle("Set up as a shelf display", isOn: $applyShelfFrame)
+                .accessibilityIdentifier("onboarding-shelf-frame")
+            Text("Show the clock and weather and keep the screen awake. Local weather uses your location only with permission.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("Start your frame") { start(demo: false) }.buttonStyle(.primaryCanvas)
+        }
+        .padding(CanvasStyle.gutter)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: CanvasStyle.radius))
     }
 
     private func filterBinding(_ keyPath: WritableKeyPath<CanvasFilters, Bool>) -> Binding<Bool> {
-        Binding(
-            get: { store.settings.filters[keyPath: keyPath] },
-            set: { value in store.settingsStore.update { $0.filters[keyPath: keyPath] = value } }
-        )
+        Binding(get: { store.settings.filters[keyPath: keyPath] },
+                set: { value in store.settingsStore.update { $0.filters[keyPath: keyPath] = value } })
     }
 
-    private func completeOnboarding() {
+    private func start(demo: Bool) {
+        guard demo || !selection.isEmpty else { return }
+        startAfterSetup = true
         store.settingsStore.update { settings in
+            if demo { settings.selectedAlbums = [BundledPhotoLibrary.landscapesAlbum] }
             settings.hasCompletedOnboarding = true
-            if applyShelfFrame {
-                settings = ShelfFrameSetup.applying(to: settings)
+            if applyShelfFrame && !demo { settings = ShelfFrameSetup.applying(to: settings) }
+        }
+        if applyShelfFrame && !demo { store.weather.update(showWeather: true) }
+    }
+}
+
+private func sourceLabel(_ title: String, _ detail: String, _ action: String) -> some View {
+    let heading = VStack(alignment: .leading, spacing: 4) {
+        Text(title).font(.headline).foregroundStyle(.primary)
+        Text(detail).font(.subheadline).foregroundStyle(.secondary)
+    }
+    let link = Text(action).font(.headline).foregroundStyle(Color.accentColor)
+    return ViewThatFits(in: .horizontal) {
+        HStack(spacing: 16) { heading.fixedSize(); Spacer(); link.fixedSize() }
+        VStack(alignment: .leading, spacing: 8) { heading; link }
+    }
+    .padding(.vertical, 16)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .contentShape(Rectangle())
+}
+
+private struct AppleSourceRow: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.openURL) private var openURL
+    var choose: (() -> Void)? = nil
+
+    var body: some View {
+        switch store.library.authorization {
+        case .notDetermined:
+            Button {
+                Task {
+                    await store.library.requestAccess()
+                    if store.library.authorization.canRead { choose?() }
+                }
+            } label: {
+                sourceLabel("Apple Photos", "Choose albums that stay up to date.", "Allow access")
             }
+        case .authorized:
+            if let choose {
+                Button(action: choose) { sourceLabel("Apple Photos", "Choose albums that stay up to date.", "Choose") }
+            }
+        case .denied, .limited:
+            let limited = store.library.authorization == .limited
+            if limited, let choose {
+                Button(action: choose) { sourceLabel("Apple Photos", "Using selected photos.", "Choose") }
+            }
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            } label: {
+                sourceLabel(limited ? "Limited access" : "Photos access is off",
+                            limited ? "Change which photos Canvas can use." : "Allow access to choose Apple albums.", "Open Settings")
+            }
+        case .restricted:
+            Text("Apple Photos is restricted on this device. Choose an included album or import from Google Photos.")
+                .foregroundStyle(.secondary).padding(.vertical)
         }
-        if applyShelfFrame {
-            store.weather.update(showWeather: true)
-        }
-        store.settingsStore.frameWasPlaying = false
     }
 }
 
 struct LibraryHomeView: View {
+    @Binding var startAfterSetup: Bool
     @EnvironmentObject private var store: AppStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showAlbumPicker = false
@@ -273,7 +270,7 @@ struct LibraryHomeView: View {
     @State private var googleAlbumNameToRefresh = "Google Photos"
     @State private var didAttemptFrameResume = false
     @AppStorage("canvas.home.preview.seed") private var previewSeed = 0
-    @State private var deviceOrientation = UIDevice.current.orientation
+    @Environment(\.canvasWindowSize) private var windowSize
 
     var body: some View {
         NavigationStack {
@@ -292,14 +289,6 @@ struct LibraryHomeView: View {
                                 minimumHeight: minimumAlbumGridHeight,
                                 bottomExtension: HomeContentGeometry.bottomEdgeExtension(reportedSafeAreaBottom: viewport.safeAreaInsets.bottom)
                             ))
-                            // A normal Google-only frame should not carry a
-                            // persistent Photos warning underneath its media.
-                            // Keep the actionable card only when there is no
-                            // selection and Apple access needs attention.
-                            if store.settings.selectedAlbums.isEmpty,
-                               !store.library.authorization.canRead {
-                                permissionCard
-                            }
                         }
                         .padding(.horizontal, CanvasLayoutMetrics.horizontalInset(sizeClass: horizontalSizeClass))
                         .padding(.bottom, 0)
@@ -341,6 +330,7 @@ struct LibraryHomeView: View {
 #endif
             .alert("Choose photos to start", isPresented: $showStartRecovery) {
                 Button("Manage albums") { showAlbumPicker = true }
+                Button("Review filters") { showSettings = true }
                 Button("Try again") { startFrame() }
                 Button("Cancel", role: .cancel) { }
             } message: {
@@ -348,9 +338,11 @@ struct LibraryHomeView: View {
             }
             .onAppear {
                 previewSeed += 1
-                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-                updateDeviceOrientation(UIDevice.current.orientation)
-                tryResumeFrameIfNeeded()
+                if startAfterSetup {
+                    startAfterSetup = false
+                    didAttemptFrameResume = true
+                    startFrame()
+                } else { tryResumeFrameIfNeeded() }
 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--canvas-ui-settings") {
                     showSettings = true
@@ -375,10 +367,6 @@ struct LibraryHomeView: View {
                 store.settingsStore.update { $0.selectedAlbums = showcase }
             }
 #endif
-            .onDisappear { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
-            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-                updateDeviceOrientation(UIDevice.current.orientation)
-            }
             .task(id: "\(previewKey)#\(previewSeed)") { await loadPreviewImages() }
         }
     }
@@ -429,6 +417,7 @@ struct LibraryHomeView: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityIdentifier("start-your-frame")
                     .accessibilityLabel("Start your frame")
+                    .accessibilityValue("\(playbackDetails). \(HomePlaybackSummary.label(queueMode: store.settings.queueMode, transition: store.settings.transition, random: store.settings.randomTransitions))")
                     .accessibilityHint("Starts the slideshow using the selected albums, or explains how to choose playable media.")
                 Text("Selected albums").font(.title3.weight(.semibold))
                 if store.settings.selectedAlbums.contains(where: { $0.source == .googlePhotos }) {
@@ -503,16 +492,8 @@ struct LibraryHomeView: View {
         .accessibilityIdentifier("empty-albums-state")
     }
 
-    private var permissionCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Photos access needed", systemImage: "lock.shield").font(.title3.weight(.semibold))
-            Text(store.library.authorization.explanation ?? "Allow access to choose albums.").foregroundStyle(.secondary)
-            Button("Request access") { Task { await store.library.requestAccess() } }.buttonStyle(.primaryCanvas)
-        }
-        .padding(24)
-        .frame(maxWidth: 680, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
-        .frame(maxWidth: .infinity, alignment: .center)
+    private var playbackDetails: String {
+        "\(store.settings.selectedAlbums.count) album\(store.settings.selectedAlbums.count == 1 ? "" : "s")  ·  \(store.settings.photoDuration.cleanSeconds) per photo"
     }
 
     private var playbackCard: some View {
@@ -537,15 +518,15 @@ struct LibraryHomeView: View {
                 Text("Start your frame")
                     .font(.title2.weight(.bold))
                     .fixedSize(horizontal: false, vertical: true)
-                Text("\(store.settings.selectedAlbums.count) album\(store.settings.selectedAlbums.count == 1 ? "" : "s")  ·  \(store.settings.photoDuration.cleanSeconds) photos")
+                Text(playbackDetails)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Label(
-                    HomePlaybackSummary.label(queueMode: store.settings.queueMode, transition: store.settings.transition),
-                    systemImage: "shuffle"
+                    HomePlaybackSummary.label(queueMode: store.settings.queueMode, transition: store.settings.transition, random: store.settings.randomTransitions),
+                    systemImage: store.settings.queueMode == .shuffle ? "shuffle" : "list.number"
                 )
                 .font(.subheadline)
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.accentColor)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
             }
@@ -563,7 +544,6 @@ struct LibraryHomeView: View {
         // Refreshing first keeps newly-added Apple Photos screenshots visible,
         // while local Google downloads remain available without a network call.
         store.library.refreshAuthorization()
-        store.library.refreshAlbums()
         let playable = CanvasPlaybackMedia.items(
             for: store.settings.selectedAlbums,
             filters: store.settings.filters,
@@ -597,7 +577,6 @@ struct LibraryHomeView: View {
         }
 #endif
         store.library.refreshAuthorization()
-        store.library.refreshAlbums()
         let playable = CanvasPlaybackMedia.items(
             for: store.settings.selectedAlbums,
             filters: store.settings.filters,
@@ -625,19 +604,36 @@ struct LibraryHomeView: View {
         if store.settings.selectedAlbums.isEmpty {
             return "Select at least one album. Landscapes, Cityscapes, and Abstract are included with Canvas and do not need Photos access."
         }
-        if !store.library.authorization.canRead {
+        if store.settings.selectedAlbums.contains(where: { $0.source == .applePhotos }), !store.library.authorization.canRead {
             return "Canvas cannot read the selected Apple Photos album yet. Allow Photos access, choose an included album, or pick a saved Google Photos album with downloaded items."
         }
-        return "The selected albums do not currently contain playable media. Check Photos access or return to Manage albums and choose another source."
+        let filters = store.settings.filters
+        if filters != CanvasFilters() {
+            return "No photos match your current selection. Review Albums & Filters or choose another album."
+        }
+        if store.settings.selectedAlbums.allSatisfy({ $0.source == .googlePhotos }) {
+            return "No Google photos are available on this device. Add or refresh photos in Manage albums."
+        }
+        return "There are no playable photos in these albums yet. Try again or choose another album."
     }
 
     private func albumCard(_ album: AlbumReference) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // Cropped decorative images must not intercept Start taps outside
             // their visible tile bounds (clipping does not clip hit testing).
-            AlbumThumbnail(album: album, previewSeed: previewSeed, isLandscapeDevice: deviceIsLandscape)
-                .frame(maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
-                .allowsHitTesting(false)
+            Button { startFrame() } label: {
+                AlbumThumbnail(album: album, previewSeed: previewSeed, isLandscapeDevice: deviceIsLandscape)
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottomLeading) {
+                        Image(systemName: "play.fill").foregroundStyle(.white).padding(14)
+                            .background(.black.opacity(0.5), in: Circle()).padding(14)
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+            .accessibilityLabel("Play all selected albums")
+            .accessibilityHint("Preview of \(album.title)")
             Text(album.title).font(.headline).lineLimit(1)
             Text(albumCardDetail(album)).font(.caption).foregroundStyle(.secondary)
             if album.source == .googlePhotos {
@@ -661,20 +657,8 @@ struct LibraryHomeView: View {
     }
 
     private var deviceIsLandscape: Bool? {
-        switch deviceOrientation {
-        case .landscapeLeft, .landscapeRight: true
-        case .portrait, .portraitUpsideDown: false
-        default: nil
-        }
-    }
-
-    private func updateDeviceOrientation(_ orientation: UIDeviceOrientation) {
-        switch orientation {
-        case .landscapeLeft, .landscapeRight, .portrait, .portraitUpsideDown:
-            deviceOrientation = orientation
-        default:
-            break
-        }
+        guard windowSize.width > 1, windowSize.height > 1 else { return nil }
+        return windowSize.width > windowSize.height
     }
 
     private var previewKey: String {
@@ -918,15 +902,27 @@ struct AlbumPickerView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(appleCategoryOrder) { category in
-                    albumCategorySection(category)
+                if store.library.authorization != .authorized {
+                    Section("Apple Photos") { AppleSourceRow() }
                 }
-                .onMove(perform: moveAppleCategory)
+                if store.library.authorization.canRead {
+                    if store.library.albums.isEmpty {
+                        Section("Apple Photos") {
+                            Text(store.library.checkingAlbums ? "Checking for albums…" : "No albums found. Choose another source or try again.")
+                            Button("Try again") { store.library.refreshAuthorization() }
+                        }
+                    } else {
+                        ForEach(appleCategoryOrder) { category in
+                            albumCategorySection(category)
+                        }
+                        .onMove(perform: moveAppleCategory)
+                    }
+                }
                 Section("Google Photos") {
                     Button { showGoogleImport = true } label: {
                         Label("Add or refresh a Google album", systemImage: "photo.badge.plus")
                     }
-                    Text("Google’s Picker returns only the items chosen in one session; it does not give Canvas a live album feed. Each run adds or refreshes those items in a saved Canvas album, keeps earlier selections, and copies new items into a dedicated Apple Photos album when Full Photos access is enabled.")
+                    Text("Save photos on this device. Add or refresh selections manually.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if googleAlbums.isEmpty {
                         Text("No Google albums saved yet.").font(.footnote).foregroundStyle(.secondary)
@@ -1008,7 +1004,7 @@ struct AlbumPickerView: View {
         let albums = appleAlbums(in: category)
         Section("Apple Photos · \(category.title)") {
             if albums.isEmpty {
-                Text(search.isEmpty ? "No \(category.title.lowercased()) available." : "No matching albums.")
+                Text(search.isEmpty ? "No albums in this section." : "No matching albums.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
@@ -1022,7 +1018,7 @@ struct AlbumPickerView: View {
         } label: {
             HStack(spacing: 14) {
                 Image(systemName: selection.contains(album.id) ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selection.contains(album.id) ? .orange : .secondary).font(.title3)
+                    .foregroundStyle(selection.contains(album.id) ? Color.accentColor : .secondary).font(.title3)
                 VStack(alignment: .leading) {
                     Text(album.title).foregroundStyle(.primary)
                     Text("\(album.estimatedCount) items\(album.isSmart ? " · Smart" : "")").font(.caption).foregroundStyle(.secondary)
@@ -1055,7 +1051,7 @@ struct GooglePhotosImportView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Google Photos") {
+                Section("Import from Google Photos") {
                     connectionStatus
                     if let lastSync = store.googlePhotos.lastSyncDate {
                         Text("Last import or update \(lastSync.formatted(date: .abbreviated, time: .shortened))")
@@ -1063,17 +1059,26 @@ struct GooglePhotosImportView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("google-last-import")
                     }
-                    Text("Local Canvas copies use \(store.googlePhotos.formattedLocalStorage) on this device. Canvas cannot follow Google shared albums automatically.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Text("Choose photos to save on this device. Add more manually. Canvas uses \(store.googlePhotos.formattedLocalStorage) here.")
+                        .font(.subheadline).foregroundStyle(.secondary)
                         .accessibilityIdentifier("google-storage-use")
                     if store.googlePhotos.configurationAvailable && !isFailure {
-                        TextField("Saved album name", text: $albumName)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Canvas album name").font(.subheadline.bold())
+                            TextField("Canvas album name", text: $albumName).textFieldStyle(.roundedBorder)
+                            Text("Use the same name to add to a saved album. Earlier selections stay.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Label(store.library.authorization == .authorized
+                              ? "Full access is on. Copies will also appear in an Apple Photos album and All Photos."
+                              : "Saved in Canvas only. Apple Photos copies stay pending until you allow full access and retry.",
+                              systemImage: "photo.on.rectangle")
+                            .font(.subheadline)
                         Button { choosePhotos() } label: {
                             Label("Open Google Photos", systemImage: "photo.badge.plus")
                         }
                         .disabled(isBusy)
-                        Text("Canvas cannot change what Google’s Picker shows. It starts with recent items—not an album list—so search for the album title, select up to 2,000 items, and tap Done. Use this same saved album name in another session to add another batch. With Full Photos access, Canvas creates or reuses only a verified Canvas-owned Apple Photos album and adds non-destructive copies there.")
+                        Text("Search for an album, select up to 2,000 items and tap Done.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     if let persistenceError = store.googlePhotos.albumPersistenceError {
@@ -1132,7 +1137,8 @@ struct GooglePhotosImportView: View {
                         }
                     }
                 }
-                Section("Shared albums and contributions") {
+                Section {
+                    DisclosureGroup("Shared albums and contributions") {
                     Text("Google’s Picker does not tell Canvas the source album, owner, or contributor. If a shared album contains photos added by someone else that Google does not return, open it in Google Photos while signed in to this account and choose Save all to library. Saving only the album to Albums does not save its contents.")
                         .accessibilityIdentifier("google-shared-contributor-guidance")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -1141,7 +1147,7 @@ struct GooglePhotosImportView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     Link("Google shared-album help", destination: URL(string: "https://support.google.com/photos/answer/6131416")!)
                 }
-                Section("Apple Photos copy") {
+                    DisclosureGroup("Apple Photos copy") {
                     Text("After Canvas saves a Google selection locally, Full Photos access lets it add non-duplicate copies to one verified Canvas-owned Apple Photos album with the saved name. Canvas never adopts an unverified user album just because its title matches. Apple Photos necessarily shows those same assets in All Photos too. Canvas never deletes or replaces Apple Photos assets, even if you delete the saved Canvas album or disconnect Google.")
                         .accessibilityIdentifier("google-apple-photos-mirror-guidance")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -1150,6 +1156,7 @@ struct GooglePhotosImportView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Open Photos Settings") { openPhotosSettings() }
                         .accessibilityIdentifier("open-photos-settings")
+                    }
                 }
                 if !store.googlePhotos.configurationAvailable {
                     Section("One-time developer setup") {

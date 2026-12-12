@@ -168,15 +168,18 @@ struct QueueBuilder {
 
         var output: [CanvasMediaItem] = []
         output.reserveCapacity(assets.count)
+        // Keep shuffled buckets immutable. Copying a bucket on every pop
+        // made a single large album quadratic. Preserve the original RNG order.
+        var remaining = buckets.mapValues(\.count)
         while !activeKeys.isEmpty {
             activeKeys.shuffle(using: &generator)
             var nextKeys: [String] = []
             nextKeys.reserveCapacity(activeKeys.count)
             for key in activeKeys {
-                guard var bucket = buckets[key], !bucket.isEmpty else { continue }
-                output.append(bucket.removeLast())
-                if !bucket.isEmpty { nextKeys.append(key) }
-                buckets[key] = bucket
+                guard let count = remaining[key], count > 0, let bucket = buckets[key] else { continue }
+                output.append(bucket[count - 1])
+                remaining[key] = count - 1
+                if count > 1 { nextKeys.append(key) }
             }
             activeKeys = nextKeys
         }
@@ -201,39 +204,6 @@ struct QueueBuilder {
         guard assets.indices.contains(index), index > 0 else { return assets }
         return Array(assets[index...]) + Array(assets[..<index])
     }
-}
-
-@MainActor
-final class QueueService: ObservableObject {
-    @Published private(set) var assets: [CanvasMediaItem] = []
-    @Published private(set) var index = 0
-    @Published private(set) var exhausted = false
-
-    func rebuild(assets: [CanvasMediaItem], settings: CanvasSettings, previousIDs: [String] = []) {
-        self.assets = QueueBuilder.build(assets, mode: settings.queueMode, repeatEnabled: settings.repeatEnabled, previousIDs: previousIDs, recentAvoidance: settings.recentAvoidance, shuffleSeed: Int.random(in: Int.min...Int.max))
-        index = min(index, max(0, self.assets.count - 1))
-        exhausted = self.assets.isEmpty
-    }
-
-    var current: CanvasMediaItem? { assets.indices.contains(index) ? assets[index] : nil }
-    func next(repeatEnabled: Bool, reshuffle: Bool = false, settings: CanvasSettings? = nil) {
-        guard !assets.isEmpty else { return }
-        if index + 1 < assets.count { index += 1; return }
-        guard repeatEnabled else { exhausted = true; return }
-        if reshuffle, let settings {
-            let previousID = current?.id
-            assets = QueueBuilder.buildNextCycle(
-                assets,
-                mode: settings.queueMode,
-                previousIDs: previousID.map { [$0] } ?? [],
-                shuffleSeed: Int.random(in: Int.min...Int.max)
-            )
-            index = 0
-        }
-        else { index = 0 }
-    }
-    func previous() { guard !assets.isEmpty else { return }; index = index > 0 ? index - 1 : assets.count - 1 }
-    func jump(to newIndex: Int) { guard assets.indices.contains(newIndex) else { return }; index = newIndex }
 }
 
 struct SeededGenerator: RandomNumberGenerator {

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import Photos
 import PhotosUI
@@ -258,7 +259,7 @@ enum LivePhotoDiagnostics {
         let file = directory.appendingPathComponent("events.txt")
         if !FileManager.default.fileExists(atPath: file.path) { FileManager.default.createFile(atPath: file.path, contents: nil) }
         if let handle = try? FileHandle(forWritingTo: file) {
-            try? handle.seekToEnd(); try? handle.write(contentsOf: Data(line.utf8)); try? handle.close()
+            _ = try? handle.seekToEnd(); try? handle.write(contentsOf: Data(line.utf8)); try? handle.close()
         }
     }
     static func capture(_ name: String) {
