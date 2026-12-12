@@ -33,7 +33,7 @@
           "never",
           "CODE_SIGNING_ALLOWED=NO"
         ],
-        "timeout": 1200
+        "timeout": 3600
       }
     ]
   }

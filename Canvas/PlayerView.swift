@@ -31,6 +31,7 @@ struct PlayerView: View {
     private struct Surface: Identifiable {
         var id = UUID()
         var frame: PlaybackViewModel.DisplayedFrame
+        var fade: FrameFade?
     }
     @State private var surfaces: [Surface] = []
     private var presentedFrame: PlaybackViewModel.DisplayedFrame? { surfaces.last?.frame }
@@ -470,6 +471,9 @@ struct PlayerView: View {
                     .filter { $0.frame.fitsPortraitPairLayout(fullscreenLayout, size: proxy.size) }
                 ForEach(visible) { surface in
                     frameLayer(surface.frame, foreground: surface.id == surfaces.last?.id, in: proxy.size)
+                        .modifier(FrameFadeModifier(fade: surface.fade) {
+                            finishFade(surface.id)
+                        })
                         .onAppear { animateMountedSurface(surface.id) }
                 }
                 if visible.isEmpty {
@@ -752,11 +756,30 @@ struct PlayerView: View {
         // During overlapping fades the previous foreground may still be
         // translucent. Keep its opaque backing until that fade completes.
         if style != .crossfade || activeTransitionStyle != .crossfade {
-            surfaces = style == .cut ? [] : [current]
+            var backing = current
+            backing.fade = nil
+            surfaces = style == .cut ? [] : [backing]
         }
         activeTransitionStyle = style
-        transitionProgress = style == .cut ? 1 : 0
-        surfaces.append(Surface(frame: frame))
+        if style == .crossfade {
+            // A fade belongs to its visit, including when another slide starts
+            // before it finishes. The shared gesture progress stays settled.
+            transitionProgress = 1
+            let duration = PlaybackTimingPolicy.normalizedTransitionDuration(store.settings.transitionDuration)
+            let fade = FrameFade(start: CACurrentMediaTime(), duration: duration)
+            surfaces.append(Surface(frame: frame, fade: fade))
+        } else {
+            transitionProgress = style == .cut ? 1 : 0
+            surfaces.append(Surface(frame: frame))
+        }
+    }
+
+    private func finishFade(_ id: UUID) {
+        guard let index = surfaces.firstIndex(where: { $0.id == id }),
+              surfaces[index].fade != nil else { return }
+        // Only the layers behind this now-opaque visit may be retired.
+        surfaces[index].fade = nil
+        surfaces.removeFirst(index)
     }
 
     private func animateMountedSurface(_ id: UUID, continuingDrag: Bool = false) {
@@ -784,7 +807,10 @@ struct PlayerView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             transitionProgress = 1
-            surfaces = Array(surfaces.suffix(1))
+            if var last = surfaces.last {
+                last.fade = nil
+                surfaces = [last]
+            }
         }
     }
 
@@ -1429,6 +1455,45 @@ struct PlayerView: View {
             store.power.beginPlayback(keepAwake: store.settings.keepAwake)
         } else {
             store.power.endPlayback()
+        }
+    }
+}
+
+/// Rendering and retirement use the same monotonic clock. A SwiftUI
+/// animation completion issued while mounting a layer can run before its
+/// first opaque frame. Driving just this layer keeps its backing visible.
+struct FrameFade {
+    let start: CFTimeInterval
+    let duration: TimeInterval
+
+    func opacity(at time: CFTimeInterval) -> Double {
+        guard duration > 0 else { return 1 }
+        let t = min(1, max(0, (time - start) / duration))
+        return t * t * (3 - 2 * t)
+    }
+}
+
+private struct FrameFadeModifier: ViewModifier {
+    let fade: FrameFade?
+    let completed: () -> Void
+
+    func body(content: Content) -> some View {
+        // Mask the whole slide once. SwiftUI can distribute an opacity
+        // modifier over the photo and its dark backdrop independently.
+        // A mask also keeps UIKit video and Live Photo views compositable.
+        content.mask {
+            if let fade {
+                TimelineView(.animation) { _ in
+                    let opacity = fade.opacity(at: CACurrentMediaTime())
+                    Rectangle()
+                        .fill(.white.opacity(opacity))
+                        .onChange(of: opacity == 1, initial: true) { _, opaque in
+                            if opaque { completed() }
+                        }
+                }
+            } else {
+                Rectangle().fill(.white)
+            }
         }
     }
 }
